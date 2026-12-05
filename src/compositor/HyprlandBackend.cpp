@@ -120,6 +120,29 @@ void clearActiveWorkspaceUrgency(const QList<HyprlandClientInfo>& clients, const
   return !workspace_id.isEmpty() && !name.isEmpty() && (reference.isSpecial() || (reference.id && *reference.id != 0));
 }
 
+void appendWorkspaceEntry(CompositorWorkspace entry, bool special, std::optional<int> workspace_number,
+                          CompositorSnapshot* snapshot, NumberedWorkspaceState* numbered, QVariantList* specials) {
+  if (special) {
+    snapshot->special_workspaces.append(entry);
+    specials->append(QVariantMap{
+        {QStringLiteral("id"), entry.id},
+        {QStringLiteral("name"), entry.display_name},
+        {QStringLiteral("active"), entry.active},
+        {QStringLiteral("urgent"), entry.urgent},
+        {QStringLiteral("occupied"), entry.occupied.value_or(false)},
+        {QStringLiteral("monitorNames"), entry.outputs},
+    });
+  } else {
+    if (*workspace_number > 0) {
+      numbered->assignments.insert(entry.id, *workspace_number);
+    }
+    if (*workspace_number <= 0 || entry.display_name != QString::number(*workspace_number)) {
+      numbered->eligible = false;
+    }
+    snapshot->workspaces.append(std::move(entry));
+  }
+}
+
 void appendWorkspaces(const QJsonArray& workspaces, const WorkspaceIndex& index, const QSet<QString>& special_outputs,
                       const QList<HyprlandClientInfo>& clients, const QHash<QString, QString>& workspace_outputs,
                       const QSet<QString>& active_workspaces, const QHash<QString, int>& window_counts,
@@ -159,25 +182,7 @@ void appendWorkspaces(const QJsonArray& workspaces, const WorkspaceIndex& index,
         snapshot->occupied_outputs[output] |= entry.occupied.value_or(false);
       }
     }
-    if (special) {
-      snapshot->special_workspaces.append(entry);
-      specials->append(QVariantMap{
-          {QStringLiteral("id"), entry.id},
-          {QStringLiteral("name"), entry.display_name},
-          {QStringLiteral("active"), entry.active},
-          {QStringLiteral("urgent"), entry.urgent},
-          {QStringLiteral("occupied"), entry.occupied.value_or(false)},
-          {QStringLiteral("monitorNames"), entry.outputs},
-      });
-    } else {
-      if (*reference.id > 0) {
-        numbered->assignments.insert(entry.id, *reference.id);
-      }
-      if (*reference.id <= 0 || name != QString::number(*reference.id)) {
-        numbered->eligible = false;
-      }
-      snapshot->workspaces.append(std::move(entry));
-    }
+    appendWorkspaceEntry(std::move(entry), special, reference.id, snapshot, numbered, specials);
     if (active && focused_clients.contains(workspace_id) &&
         (special || !special_outputs.contains(workspace_outputs.value(workspace_id)))) {
       const HyprlandClientInfo& client = focused_clients[workspace_id];
@@ -185,6 +190,26 @@ void appendWorkspaces(const QJsonArray& workspaces, const WorkspaceIndex& index,
                                       {.app_id = client.app_class, .title = client.title});
     }
   }
+}
+QHash<QString, QString> collectWorkspaceSelectors(const QJsonArray& workspaces, const WorkspaceIndex& index,
+                                                  QHash<QString, QString>& workspace_outputs,
+                                                  QHash<QString, QString>& selectors) {
+  QHash<QString, QString> workspace_ids;
+  for (const auto value : workspaces) {
+    const auto reference = parseHyprlandWorkspaceReference(value.toObject());
+    const QString identity = index.resolve(reference);
+    if (!identity.isEmpty()) {
+      const QString workspace_id = reference.isSpecial() ? reference.name : QString::number(reference.id.value_or(0));
+      workspace_ids.insert(identity, workspace_id);
+      if (!reference.isSpecial()) {
+        selectors.insert(workspace_id, *reference.id > 0 ? workspace_id : QStringLiteral("name:") + reference.name);
+      }
+      if (!workspace_outputs.contains(identity)) {
+        workspace_outputs.insert(identity, value.toObject().value(QStringLiteral("monitor")).toString());
+      }
+    }
+  }
+  return workspace_ids;
 }
 }  // namespace
 
@@ -424,22 +449,9 @@ void HyprlandBackend::publishClients(const QByteArray& clients_json) {
   QList<WindowActivationCandidate> activation_candidates;
   QList<QString> activation_addresses;
   window_ids_.clear();
-  QHash<QString, QString> workspace_ids;
   workspace_selectors_.clear();
-  for (const auto value : workspaces.array()) {
-    const auto reference = parseHyprlandWorkspaceReference(value.toObject());
-    const QString identity = index.resolve(reference);
-    if (!identity.isEmpty()) {
-      const QString id = reference.isSpecial() ? reference.name : QString::number(reference.id.value_or(0));
-      workspace_ids.insert(identity, id);
-      if (!reference.isSpecial()) {
-        workspace_selectors_.insert(id, *reference.id > 0 ? id : QStringLiteral("name:") + reference.name);
-      }
-      if (!workspace_outputs.contains(identity)) {
-        workspace_outputs.insert(identity, value.toObject().value(QStringLiteral("monitor")).toString());
-      }
-    }
-  }
+  const auto workspace_ids =
+      collectWorkspaceSelectors(workspaces.array(), index, workspace_outputs, workspace_selectors_);
   for (const HyprlandClientInfo& client : *clients) {
     if (client.address.isEmpty()) {
       continue;

@@ -31,14 +31,14 @@ std::optional<Integer> positiveInteger(const QJsonValue& value) {
 
 std::optional<QRectF> swayLayoutRect(const QJsonObject& node) {
   const auto rect = node.value(QStringLiteral("rect")).toObject();
-  const auto x = rect.value(QStringLiteral("x"));
-  const auto y = rect.value(QStringLiteral("y"));
+  const auto left = rect.value(QStringLiteral("x"));
+  const auto top = rect.value(QStringLiteral("y"));
   const double width = rect.value(QStringLiteral("width")).toDouble();
   const double height = rect.value(QStringLiteral("height")).toDouble();
-  if (!x.isDouble() || !y.isDouble() || width <= 0 || height <= 0) {
+  if (!left.isDouble() || !top.isDouble() || width <= 0 || height <= 0) {
     return std::nullopt;
   }
-  return QRectF(x.toDouble(), y.toDouble(), width, height);
+  return QRectF(left.toDouble(), top.toDouble(), width, height);
 }
 
 void observeSwayWindow(const QJsonObject& node, bool fullscreen, const QString& output, const QString& workspace,
@@ -134,6 +134,14 @@ void inspectSwayTree(const QJsonObject& node, const QString& output, const QStri
         inspectSwayTree(value.toObject(), next_output, next_workspace, project_snapshot, occupied, active_windows,
                         activation_windows, windows, fullscreen);
       }
+    }
+  }
+}
+void resolveWorkspaceIds(QList<CompositorWindow>& windows, const QHash<QString, QString>& ids_by_name) {
+  for (auto& window : windows) {
+    if (window.workspace_id) {
+      const auto found = ids_by_name.constFind(*window.workspace_id);
+      window.workspace_id = found == ids_by_name.cend() ? std::nullopt : std::optional(*found);
     }
   }
 }
@@ -270,12 +278,7 @@ std::optional<SwayRefreshResult> parseSwayRefresh(const QByteArray& workspaces_j
         .occupied = occupied.value(name, false),
     });
   }
-  for (auto& window : snapshot.windows) {
-    if (window.workspace_id) {
-      const auto found = ids_by_name.constFind(*window.workspace_id);
-      window.workspace_id = found == ids_by_name.cend() ? std::nullopt : std::optional(*found);
-    }
-  }
+  resolveWorkspaceIds(snapshot.windows, ids_by_name);
   return SwayRefreshResult{
       .snapshot = std::move(snapshot),
       .windows = std::move(activation_windows),

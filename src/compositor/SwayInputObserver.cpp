@@ -60,6 +60,8 @@ class SwayInputObserver::Connection final : public QObject {
   }
 
  private:
+  Q_DISABLE_COPY_MOVE(Connection)
+
   void open() {
     const QString path = qEnvironmentVariable("SWAYSOCK");
     if (path.isEmpty()) {

@@ -34,6 +34,8 @@ class ScopedSwaySocket {
   }
 
  private:
+  Q_DISABLE_COPY_MOVE(ScopedSwaySocket)
+
   QByteArray previous_ = qgetenv("SWAYSOCK");
 };
 

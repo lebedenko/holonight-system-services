@@ -21,6 +21,8 @@ class SwayInputObserver final : public QObject {
   void layoutNameChanged();
 
  private:
+  Q_DISABLE_COPY_MOVE(SwayInputObserver)
+
   class Connection;
   QString layout_name_;
   std::unique_ptr<Connection> connection_;
