@@ -4,6 +4,7 @@
 
 #include <QLoggingCategory>
 #include <QMetaObject>
+#include <QRegularExpression>
 #include <QSet>
 #include <QString>
 
@@ -71,38 +72,74 @@ QString classifyBusType(const pa_proplist* proplist, const QString& device_name,
   return QStringLiteral("Unknown");
 }
 
-static QString iconNameFromProplist(const pa_proplist* proplist, bool is_sink, const QString& device_name,
-                                    const QString& active_port_name) {
-  const char* icon = proplist != nullptr ? pa_proplist_gets(proplist, PA_PROP_DEVICE_ICON_NAME) : nullptr;
-  QString reported_icon = QString::fromUtf8(icon != nullptr ? icon : "");
+static QString propertyValue(const pa_proplist* proplist, const char* key) {
+  const char* value = proplist != nullptr ? pa_proplist_gets(proplist, key) : nullptr;
+  return QString::fromUtf8(value != nullptr ? value : "");
+}
 
-  const char* form_factor = proplist != nullptr ? pa_proplist_gets(proplist, PA_PROP_DEVICE_FORM_FACTOR) : nullptr;
-  const QString form_factor_str = QString::fromUtf8(form_factor != nullptr ? form_factor : "");
-  const bool generic_card_icon = reported_icon.isEmpty() || reported_icon == QStringLiteral("audio-card") ||
-                                 reported_icon.startsWith(QStringLiteral("audio-card-"));
-  if (is_sink && generic_card_icon && looksLikeDigitalOutput(form_factor_str, device_name, active_port_name)) {
+static QString digitalOutputIcon(const QStringList& tokens) {
+  if (tokens.contains(QStringLiteral("hdmi")) || tokens.contains(QStringLiteral("displayport"))) {
     return QStringLiteral("video-display");
   }
-  if (!is_sink && generic_card_icon) {
-    return QStringLiteral("audio-input-microphone");
-  }
-  if (!reported_icon.isEmpty()) {
-    return reported_icon;
-  }
-  if (form_factor_str == QStringLiteral("headphone")) {
-    return QStringLiteral("audio-headphones");
-  }
-  if (form_factor_str == QStringLiteral("headset") || form_factor_str == QStringLiteral("hands-free")) {
-    return QStringLiteral("audio-headset");
-  }
-  if (form_factor_str == QStringLiteral("microphone")) {
-    return QStringLiteral("audio-input-microphone");
-  }
-  if (form_factor_str == QStringLiteral("speaker") || form_factor_str == QStringLiteral("internal") ||
-      form_factor_str.isEmpty()) {
-    return is_sink ? QStringLiteral("audio-speakers") : QStringLiteral("audio-input-microphone");
+  if (tokens.contains(QStringLiteral("spdif")) || tokens.contains(QStringLiteral("iec958"))) {
+    return QStringLiteral("audio-spdif");
   }
   return {};
+}
+
+static QStringList deviceTokens(const QString& identifier) {
+  static const QRegularExpression separator(QStringLiteral("[^a-z0-9]+"));
+  return identifier.toLower().split(separator, Qt::SkipEmptyParts);
+}
+
+static QString iconFromDeviceMetadata(const QString& identifier, bool is_sink) {
+  const auto tokens = deviceTokens(identifier);
+  if (is_sink) {
+    auto digital_icon = digitalOutputIcon(tokens);
+    if (!digital_icon.isEmpty()) {
+      return digital_icon;
+    }
+  }
+  if (tokens.contains(QStringLiteral("mic")) || tokens.contains(QStringLiteral("microphone"))) {
+    return QStringLiteral("audio-input-microphone");
+  }
+  if (tokens.contains(QStringLiteral("handsfree")) || tokens.contains(QStringLiteral("speakerphone")) ||
+      (u'-' + tokens.join(u'-') + u'-').contains(QStringLiteral("-hands-free-"))) {
+    return QStringLiteral("audio-handsfree");
+  }
+  if (tokens.contains(QStringLiteral("headset"))) {
+    return QStringLiteral("audio-headset");
+  }
+  if (tokens.contains(QStringLiteral("headphone")) || tokens.contains(QStringLiteral("headphones"))) {
+    return QStringLiteral("audio-headphones");
+  }
+  if (tokens.contains(QStringLiteral("speaker")) || tokens.contains(QStringLiteral("speakers"))) {
+    return QStringLiteral("audio-speakers");
+  }
+  return {};
+}
+
+static QString iconNameFromProplist(const pa_proplist* proplist, bool is_sink, const QString& device_name,
+                                    const QString& active_port_name) {
+  auto reported_icon = propertyValue(proplist, PA_PROP_DEVICE_ICON_NAME);
+  if (!reported_icon.isEmpty() && reported_icon != QStringLiteral("audio-card") &&
+      !reported_icon.startsWith(QStringLiteral("audio-card-"))) {
+    return reported_icon;
+  }
+  for (const auto& identifier : {active_port_name, propertyValue(proplist, PA_PROP_DEVICE_FORM_FACTOR)}) {
+    auto icon = iconFromDeviceMetadata(identifier, is_sink);
+    if (!icon.isEmpty()) {
+      return icon;
+    }
+  }
+  if (!is_sink) {
+    return QStringLiteral("audio-input-microphone");
+  }
+  auto digital_icon = digitalOutputIcon(deviceTokens(device_name));
+  if (!digital_icon.isEmpty()) {
+    return digital_icon;
+  }
+  return reported_icon.isEmpty() ? QStringLiteral("audio-speakers") : reported_icon;
 }
 
 static QString bluetoothCodecFromProplist(const pa_proplist* proplist) {
@@ -118,11 +155,6 @@ static QString bluetoothCodecFromProplist(const pa_proplist* proplist) {
     return QString::fromUtf8(codec);
   }
   return QStringLiteral("PCM");
-}
-
-static QString propertyValue(const pa_proplist* proplist, const char* key) {
-  const char* value = proplist != nullptr ? pa_proplist_gets(proplist, key) : nullptr;
-  return QString::fromUtf8(value != nullptr ? value : "");
 }
 
 static void populateDeviceIdentity(AudioDevice& device, const pa_proplist* proplist, const char* port_name,

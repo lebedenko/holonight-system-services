@@ -1,3 +1,4 @@
+#include "AudioDeviceModel.h"
 #include "PulseAudioBackend.h"
 
 using namespace HoloNight::System;
@@ -7,7 +8,9 @@ using namespace HoloNight::System;
 #include <QSignalSpy>
 #include <QTest>
 
+#include <array>
 #include <gtest/gtest.h>
+#include <memory>
 #include <vector>
 
 // NOLINTBEGIN(readability-named-parameter,readability-identifier-length,cppcoreguidelines-pro-type-reinterpret-cast)
@@ -1056,6 +1059,211 @@ TEST(PulseAudioBackend, GenericAnalogCardSourceUsesMicrophoneIcon) {
     pa_proplist_free(source.proplist);
   }
 
+  PulseAudioBackend::resetPulseAudioSystem();
+}
+
+TEST(PulseAudioBackend, SelectsDeviceIconFromStableMetadata) {
+  struct IconCase {
+    bool output;
+    const char* reported;
+    const char* port;
+    const char* form;
+    const char* name;
+    const char* bus;
+    const char* expected;
+  };
+  constexpr std::array cases{
+      IconCase{.output = true,
+               .reported = "audio-card-pci",
+               .port = "analog-output-speaker",
+               .form = "headset",
+               .name = "alsa_output.pci",
+               .bus = "pci",
+               .expected = "audio-speakers"},
+      IconCase{.output = true,
+               .reported = "audio-card",
+               .port = "analog-output-headphones",
+               .form = "speaker",
+               .name = "alsa_output.pci",
+               .bus = "pci",
+               .expected = "audio-headphones"},
+      IconCase{.output = false,
+               .reported = "audio-card",
+               .port = "analog-input-headphone-mic",
+               .form = "headset",
+               .name = "alsa_input.pci",
+               .bus = "pci",
+               .expected = "audio-input-microphone"},
+      IconCase{.output = true,
+               .reported = "audio-card-usb",
+               .port = nullptr,
+               .form = "headset",
+               .name = "alsa_output.usb",
+               .bus = "usb",
+               .expected = "audio-headset"},
+      IconCase{.output = false,
+               .reported = "audio-card-usb",
+               .port = nullptr,
+               .form = "microphone",
+               .name = "alsa_input.usb",
+               .bus = "usb",
+               .expected = "audio-input-microphone"},
+      IconCase{.output = true,
+               .reported = "audio-card-bluetooth",
+               .port = nullptr,
+               .form = "hands-free",
+               .name = "bluez_output",
+               .bus = "bluetooth",
+               .expected = "audio-handsfree"},
+      IconCase{.output = true,
+               .reported = "audio-card",
+               .port = "hdmi-output-0",
+               .form = "speaker",
+               .name = "alsa_output.pci.iec958-stereo",
+               .bus = "pci",
+               .expected = "video-display"},
+      IconCase{.output = true,
+               .reported = "audio-card",
+               .port = nullptr,
+               .form = nullptr,
+               .name = "alsa_output.pci.displayport-stereo",
+               .bus = "pci",
+               .expected = "video-display"},
+      IconCase{.output = true,
+               .reported = "audio-card",
+               .port = "iec958-stereo-output",
+               .form = "speaker",
+               .name = "alsa_output.pci.hdmi-stereo",
+               .bus = "pci",
+               .expected = "audio-spdif"},
+      IconCase{.output = true,
+               .reported = nullptr,
+               .port = nullptr,
+               .form = nullptr,
+               .name = "alsa_output.pci.spdif-stereo",
+               .bus = "pci",
+               .expected = "audio-spdif"},
+      IconCase{.output = true,
+               .reported = nullptr,
+               .port = nullptr,
+               .form = nullptr,
+               .name = "unknown",
+               .bus = nullptr,
+               .expected = "audio-speakers"},
+      IconCase{.output = false,
+               .reported = nullptr,
+               .port = nullptr,
+               .form = nullptr,
+               .name = "unknown",
+               .bus = nullptr,
+               .expected = "audio-input-microphone"},
+      IconCase{.output = true,
+               .reported = "audio-card-analog-platform",
+               .port = "analog-output-lineout",
+               .form = nullptr,
+               .name = "platform",
+               .bus = nullptr,
+               .expected = "audio-card-analog-platform"},
+      IconCase{.output = true,
+               .reported = "vendor-specific-icon",
+               .port = "hdmi-output-0",
+               .form = "speaker",
+               .name = "alsa_output.pci",
+               .bus = "pci",
+               .expected = "vendor-specific-icon"},
+  };
+
+  FakePulseAudioSystem mock_sys;
+  PulseAudioBackend::setPulseAudioSystem(&mock_sys);
+  {
+    PulseAudioBackend backend;
+    QSignalSpy added(&backend, &PulseAudioBackend::deviceAdded);
+    backend.start();
+    mock_sys.context_state = PA_CONTEXT_READY;
+    mock_sys.state_cb(mock_sys.mock_context, mock_sys.state_userdata);
+    pa_server_info server{};
+    mock_sys.server_info_cb(mock_sys.mock_context, &server, mock_sys.server_info_userdata);
+
+    for (const auto& entry : cases) {
+      SCOPED_TRACE(entry.expected);
+      std::unique_ptr<pa_proplist, decltype(&pa_proplist_free)> properties(pa_proplist_new(), pa_proplist_free);
+      if (entry.reported != nullptr) {
+        pa_proplist_sets(properties.get(), PA_PROP_DEVICE_ICON_NAME, entry.reported);
+      }
+      if (entry.form != nullptr) {
+        pa_proplist_sets(properties.get(), PA_PROP_DEVICE_FORM_FACTOR, entry.form);
+      }
+      if (entry.bus != nullptr) {
+        pa_proplist_sets(properties.get(), PA_PROP_DEVICE_BUS, entry.bus);
+      }
+      if (entry.output) {
+        pa_sink_port_info port{};
+        port.name = entry.port;
+        pa_sink_info device{};
+        device.name = entry.name;
+        device.active_port = entry.port != nullptr ? &port : nullptr;
+        device.proplist = properties.get();
+        mock_sys.sink_cb(mock_sys.mock_context, &device, 0, mock_sys.sink_userdata);
+      } else {
+        pa_source_port_info port{};
+        port.name = entry.port;
+        pa_source_info device{};
+        device.name = entry.name;
+        device.active_port = entry.port != nullptr ? &port : nullptr;
+        device.monitor_of_sink = PA_INVALID_INDEX;
+        device.proplist = properties.get();
+        mock_sys.source_cb(mock_sys.mock_context, &device, 0, mock_sys.source_userdata);
+      }
+      QCoreApplication::processEvents();
+      EXPECT_EQ(added.count(), 1);
+      if (!added.isEmpty()) {
+        EXPECT_EQ(added.takeFirst().at(0).value<AudioDevice>().icon_name, QString::fromLatin1(entry.expected));
+      }
+    }
+  }
+  PulseAudioBackend::resetPulseAudioSystem();
+}
+
+TEST(PulseAudioBackend, ActivePortChangeUpdatesModelIconOnSameDevice) {
+  FakePulseAudioSystem mock_sys;
+  PulseAudioBackend::setPulseAudioSystem(&mock_sys);
+  {
+    PulseAudioBackend backend;
+    AudioDeviceModel model;
+    QObject::connect(&backend, &PulseAudioBackend::deviceAdded, &model, &AudioDeviceModel::applyAdd);
+    QObject::connect(&backend, &PulseAudioBackend::deviceChanged, &model, &AudioDeviceModel::applyChange);
+    QSignalSpy changed(&model, &AudioDeviceModel::dataChanged);
+    backend.start();
+    mock_sys.context_state = PA_CONTEXT_READY;
+    mock_sys.state_cb(mock_sys.mock_context, mock_sys.state_userdata);
+    pa_server_info server{};
+    mock_sys.server_info_cb(mock_sys.mock_context, &server, mock_sys.server_info_userdata);
+
+    pa_sink_port_info port{};
+    port.name = "analog-output-speaker";
+    pa_sink_info device{};
+    device.index = 42;
+    device.name = "alsa_output.pci.analog-stereo";
+    device.active_port = &port;
+    mock_sys.sink_cb(mock_sys.mock_context, &device, 0, mock_sys.sink_userdata);
+    QCoreApplication::processEvents();
+
+    const auto role = static_cast<int>(AudioDeviceModel::Role::IconName);
+    EXPECT_EQ(model.data(model.index(0), role).toString(), QStringLiteral("audio-speakers"));
+    port.name = "analog-output-headphones";
+    const auto update =
+        static_cast<pa_subscription_event_type_t>(PA_SUBSCRIPTION_EVENT_SINK | PA_SUBSCRIPTION_EVENT_CHANGE);
+    mock_sys.subscribe_cb(mock_sys.mock_context, update, device.index, mock_sys.subscribe_userdata);
+    mock_sys.sink_by_idx_cb(mock_sys.mock_context, &device, 0, mock_sys.sink_by_idx_userdata);
+    QCoreApplication::processEvents();
+
+    EXPECT_EQ(model.rowCount(), 1);
+    EXPECT_EQ(model.data(model.index(0), role).toString(), QStringLiteral("audio-headphones"));
+    EXPECT_EQ(changed.count(), 1);
+    if (!changed.isEmpty()) {
+      EXPECT_TRUE(changed.first().at(2).value<QList<int>>().contains(role));
+    }
+  }
   PulseAudioBackend::resetPulseAudioSystem();
 }
 
