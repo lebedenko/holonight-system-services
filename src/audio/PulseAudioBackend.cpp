@@ -277,7 +277,10 @@ AudioDevice PulseAudioBackend::Impl::sourceToDevice(const pa_source_info* info) 
 }
 
 void PulseAudioBackend::Impl::warnIfMetadataMissing(const AudioDevice& dev) const {
-  const bool metadata_missing = dev.bus_type == QStringLiteral("Unknown") || dev.icon_name.isEmpty();
+  // PipeWire creates this fallback sink without a hardware bus.
+  const bool is_fallback_sink = dev.type == AudioDeviceType::Sink && dev.name == QStringLiteral("auto_null");
+  const bool metadata_missing =
+      (dev.bus_type == QStringLiteral("Unknown") && !is_fallback_sink) || dev.icon_name.isEmpty();
   const quint64 warning_key = (static_cast<quint64>(dev.type) << 32U) | dev.id;
   if (!metadata_missing || metadata_warned_ids.contains(warning_key)) {
     return;

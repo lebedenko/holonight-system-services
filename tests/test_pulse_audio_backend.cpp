@@ -4,6 +4,7 @@ using namespace HoloNight::System;
 #include "PulseAudioSystem.h"
 
 #include <QCoreApplication>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTest>
 
@@ -916,6 +917,59 @@ TEST(PulseAudioBackend, SinkToDevicePopulatesChannelCountSampleRateAndMetadata) 
   }
 
   PulseAudioBackend::resetPulseAudioSystem();
+}
+
+TEST(PulseAudioBackend, FallbackSinkWithoutHardwareBusIsUsableAndQuiet) {
+  FakePulseAudioSystem mock_sys;
+  PulseAudioBackend::setPulseAudioSystem(&mock_sys);
+  const auto reset = qScopeGuard([] { PulseAudioBackend::resetPulseAudioSystem(); });
+
+  PulseAudioBackend backend;
+  QSignalSpy device_added_spy(&backend, &PulseAudioBackend::deviceAdded);
+  backend.start();
+  mock_sys.context_state = PA_CONTEXT_READY;
+  mock_sys.state_cb(mock_sys.mock_context, mock_sys.state_userdata);
+
+  pa_server_info info{};
+  info.default_sink_name = "auto_null";
+  mock_sys.server_info_cb(mock_sys.mock_context, &info, mock_sys.server_info_userdata);
+  ASSERT_NE(mock_sys.sink_cb, nullptr);
+
+  pa_sink_info sink{};
+  sink.index = 7;
+  sink.name = "auto_null";
+  sink.channel_map.channels = 2;
+  pa_cvolume_set(&sink.volume, 2, PA_VOLUME_NORM);
+
+  static QStringList warnings;
+  warnings.clear();
+  const auto previous_handler = qInstallMessageHandler(
+      [](QtMsgType type, const QMessageLogContext& context, const QString& message) {
+        if (type == QtWarningMsg && qstrcmp(context.category, "holonight.audio.backend") == 0 &&
+            message.contains(QStringLiteral("incomplete metadata"))) {
+          warnings.append(message);
+        }
+      });
+  const auto restore_handler = qScopeGuard([previous_handler] { qInstallMessageHandler(previous_handler); });
+  mock_sys.sink_cb(mock_sys.mock_context, &sink, 0, mock_sys.sink_userdata);
+  QCoreApplication::processEvents();
+
+  ASSERT_EQ(device_added_spy.count(), 1);
+  const auto fallback = device_added_spy.first().at(0).value<AudioDevice>();
+  EXPECT_EQ(fallback.name, QStringLiteral("auto_null"));
+  EXPECT_EQ(fallback.type, AudioDeviceType::Sink);
+  EXPECT_TRUE(fallback.is_default);
+  EXPECT_EQ(fallback.icon_name, QStringLiteral("audio-speakers"));
+  EXPECT_TRUE(warnings.isEmpty());
+
+  sink.index = 8;
+  sink.name = "auto_null_other";
+  mock_sys.sink_cb(mock_sys.mock_context, &sink, 0, mock_sys.sink_userdata);
+  QCoreApplication::processEvents();
+
+  EXPECT_EQ(device_added_spy.count(), 2);
+  ASSERT_EQ(warnings.size(), 1);
+  EXPECT_TRUE(warnings.first().contains(QStringLiteral("auto_null_other")));
 }
 
 TEST(PulseAudioBackend, HdmiSinkOverridesGenericCardIconWithDisplayIcon) {
