@@ -943,8 +943,8 @@ TEST(PulseAudioBackend, FallbackSinkWithoutHardwareBusIsUsableAndQuiet) {
 
   static QStringList warnings;
   warnings.clear();
-  const auto previous_handler = qInstallMessageHandler(
-      [](QtMsgType type, const QMessageLogContext& context, const QString& message) {
+  const auto previous_handler =
+      qInstallMessageHandler([](QtMsgType type, const QMessageLogContext& context, const QString& message) {
         if (type == QtWarningMsg && qstrcmp(context.category, "holonight.audio.backend") == 0 &&
             message.contains(QStringLiteral("incomplete metadata"))) {
           warnings.append(message);
