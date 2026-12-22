@@ -47,3 +47,15 @@ authorization cancellation, no force options, isolated D-Bus invalidation/hotplu
 replies, restart identity retirement, mount-path completion, and independent-controller convergence.
 Consumer visibility policy and navigation checks are deliberately owned by I-002/I-003 and remain pending.
 Manual hardware/polkit checks belong to final ecosystem acceptance and are not simulated as successful here.
+
+## Drive metadata and invalidation
+
+Enumeration and property notifications share the same authoritative object graph.
+Expose Media, MediaCompatibility, Optical, MediaRemovable, MediaAvailable (as
+mediaPresent), Removable and ConnectionBus independently. RotationRate accepts
+the signed D-Bus integer, including -1 and zero. Missing or mistyped values
+produce an invalid model role. On invalidation clear that drive's RPM in the last
+published snapshot while a refresh is pending. A newer revision supersedes any
+earlier reply. Discard the retained graph on owner loss, stop or enumeration
+failure. The UDisks tests exercise delayed snapshots and persistent row identity.
+Consumers own descriptions, classification and icon selection.

@@ -41,6 +41,8 @@ class UDisks2Backend final : public StorageBackend {
   quint64 generation_ = 0;
   quint64 revision_ = 0;
   QHash<QString, QString> ids_;
+  QList<StorageDrive> drives_;
+  QList<StorageVolume> volumes_;
   QList<StorageResult> completions_;
 };
 }  // namespace HoloNight::System

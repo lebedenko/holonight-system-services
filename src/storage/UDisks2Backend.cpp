@@ -108,6 +108,8 @@ void UDisks2Backend::setOwner(const QString& owner) {
   refreshing_ = false;
   owner_ = owner;
   ids_.clear();
+  drives_.clear();
+  volumes_.clear();
   completions_.clear();
   emit snapshotChanged({}, {}, false);
   if (!owner_.isEmpty()) {
@@ -123,10 +125,21 @@ void UDisks2Backend::interfacesRemoved(const QDBusObjectPath& path, const QStrin
   }
   changed();
 }
-void UDisks2Backend::propertiesChanged(const QString& /*unused*/, const QVariantMap& /*unused*/,
-                                       const QStringList& /*unused*/, const QDBusMessage& /*unused*/) {
-  // A fresh authoritative snapshot also resolves invalidated properties.
+void UDisks2Backend::propertiesChanged(const QString& interface, const QVariantMap& /*unused*/,
+                                       const QStringList& invalidated, const QDBusMessage& message) {
   changed();
+  if (interface != driveInterface || !invalidated.contains(QStringLiteral("RotationRate")) ||
+      message.service() != owner_) {
+    return;
+  }
+  const auto drive_id = ids_.value(key(message.path(), interface));
+  for (auto& drive : drives_) {
+    if (drive.id == drive_id && drive.rotationRate) {
+      drive.rotationRate.reset();
+      emit snapshotChanged(drives_, volumes_, true);
+      return;
+    }
+  }
 }
 void UDisks2Backend::changed() {
   ++revision_;
@@ -159,6 +172,8 @@ void UDisks2Backend::refresh() {
             }
             if (reply.isError()) {
               ids_.clear();
+              drives_.clear();
+              volumes_.clear();
               completions_.clear();
               emit snapshotChanged({}, {}, false);
               return;
@@ -224,8 +239,8 @@ void UDisks2Backend::publish(const StorageObjects& objects) {
       drive.optical = props.value(QStringLiteral("Optical")).toBool();
       drive.canEject = props.value(QStringLiteral("Ejectable")).toBool();
       drive.canPowerOff = props.value(QStringLiteral("CanPowerOff")).toBool();
-      if (props.contains(QStringLiteral("RotationRate"))) {
-        drive.rotationRate = props.value(QStringLiteral("RotationRate")).toInt();
+      if (const auto rpm = props.value(QStringLiteral("RotationRate")); rpm.typeId() == QMetaType::Int) {
+        drive.rotationRate = rpm.toInt();
       }
       drives.append(drive);
     }
@@ -293,7 +308,9 @@ void UDisks2Backend::publish(const StorageObjects& objects) {
       break;
     }
   }
-  emit snapshotChanged(drives, volumes, true);
+  drives_ = std::move(drives);
+  volumes_ = std::move(volumes);
+  emit snapshotChanged(drives_, volumes_, true);
 }
 // The watcher is QObject-parented and deleteLater() is called on completion.
 // NOLINTBEGIN(clang-analyzer-cplusplus.NewDeleteLeaks)
