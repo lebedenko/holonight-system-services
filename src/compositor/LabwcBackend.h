@@ -4,6 +4,8 @@
 #include "qwayland-wlr-foreign-toplevel-management-unstable-v1.h"
 
 class LabwcProtocol;
+class LabwcMembership;
+class LabwcObservation;
 class LabwcWindow;
 
 class LabwcBackend final : public CompositorBackend {
@@ -21,6 +23,7 @@ class LabwcBackend final : public CompositorBackend {
 
  private:
   friend class LabwcProtocol;
+  friend class LabwcObservation;
   friend class LabwcWindow;
   void connectProtocol();
   void protocolFinished();
@@ -30,6 +33,7 @@ class LabwcBackend final : public CompositorBackend {
   GenericBackend workspace_;
   CompositorSnapshot workspace_snapshot_;
   std::unique_ptr<LabwcProtocol> protocol_;
+  std::unique_ptr<LabwcMembership> membership_;
   QList<LabwcWindow*> windows_;
   QTimer reconnect_timer_;
   quint64 activation_order_{0};

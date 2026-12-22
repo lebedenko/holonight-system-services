@@ -1,6 +1,8 @@
 #include "LabwcBackend.h"
 
 #include "ForeignToplevelState.h"
+#include "LabwcMembership.h"
+#include "qwayland-holonight-workspace-membership-v1.h"
 
 #include <QGuiApplication>
 #include <QScreen>
@@ -10,6 +12,46 @@
 #include <algorithm>
 #include <cstring>
 #include <span>
+#include <wayland-client.h>
+
+class LabwcMembership final : public QWaylandClientExtensionTemplate<LabwcMembership>,
+                              public QtWayland::holonight_workspace_membership_v1 {
+ public:
+  LabwcMembership() : QWaylandClientExtensionTemplate(1) {}
+  ~LabwcMembership() override {
+    if (isInitialized()) {
+      destroy();
+    }
+  }
+  void start() { initialize(); }
+};
+
+class LabwcObservation final : public QtWayland::holonight_workspace_observation_v1 {
+ public:
+  LabwcObservation(struct ::holonight_workspace_observation_v1* object, LabwcBackend* backend)
+      : QtWayland::holonight_workspace_observation_v1(object), backend_(backend) {}
+  ~LabwcObservation() override {
+    if (isInitialized()) {
+      destroy();
+    }
+  }
+  LabwcAssignment assignment;
+
+ private:
+  void holonight_workspace_observation_v1_assignment(const QString& workspace, uint32_t pinned) override {
+    assignment.assign(workspace, pinned);
+  }
+  void holonight_workspace_observation_v1_done() override {
+    assignment.commit();
+    backend_->schedulePublish();
+  }
+  void holonight_workspace_observation_v1_closed() override {
+    assignment = {};
+    destroy();
+    backend_->schedulePublish();
+  }
+  LabwcBackend* backend_;
+};
 
 class LabwcWindow final : public QtWayland::zwlr_foreign_toplevel_handle_v1 {
  public:
@@ -17,7 +59,15 @@ class LabwcWindow final : public QtWayland::zwlr_foreign_toplevel_handle_v1 {
     return foreignToplevelOperations(static_cast<int>(version()));
   }
   LabwcWindow(struct ::zwlr_foreign_toplevel_handle_v1* handle, LabwcBackend* backend)
-      : QtWayland::zwlr_foreign_toplevel_handle_v1(handle), backend_(backend) {}
+      : QtWayland::zwlr_foreign_toplevel_handle_v1(handle), backend_(backend) {
+    observe();
+  }
+  void observe() {
+    observation_.reset();
+    if (backend_->membership_->isActive()) {
+      observation_ = std::make_unique<LabwcObservation>(backend_->membership_->observe(object()), backend_);
+    }
+  }
   LabwcWindow(const LabwcWindow&) = delete;
   LabwcWindow& operator=(const LabwcWindow&) = delete;
   LabwcWindow(LabwcWindow&&) = delete;
@@ -70,6 +120,7 @@ class LabwcWindow final : public QtWayland::zwlr_foreign_toplevel_handle_v1 {
 
  private:
   friend class LabwcBackend;
+  std::unique_ptr<LabwcObservation> observation_;
   ForeignToplevelState state_;
   QString identifier_{QUuid::createUuid().toString(QUuid::WithoutBraces)};
   LabwcBackend* backend_;
@@ -85,7 +136,31 @@ class LabwcProtocol final : public QWaylandClientExtensionTemplate<LabwcProtocol
   LabwcProtocol& operator=(const LabwcProtocol&) = delete;
   LabwcProtocol(LabwcProtocol&&) = delete;
   LabwcProtocol& operator=(LabwcProtocol&&) = delete;
+  // The foreign manager has no enumeration-done event. Fence its initial
+  // announcements before an empty inventory can imply empty workspaces.
+  void beginEnumeration() {
+    static constexpr wl_callback_listener listener{.done = [](void* data, wl_callback* callback, uint32_t) {
+      auto* self = static_cast<LabwcProtocol*>(data);
+      wl_callback_destroy(callback);
+      self->enumeration_ = nullptr;
+      self->enumerated_ = true;
+      self->backend_->schedulePublish();
+    }};
+    enumerated_ = false;
+    if (enumeration_) {
+      wl_callback_destroy(enumeration_);
+    }
+    auto* native = qGuiApp->nativeInterface<QNativeInterface::QWaylandApplication>();
+    enumeration_ = wl_display_sync(native->display());
+    if (enumeration_) {
+      wl_callback_add_listener(enumeration_, &listener, this);
+    }
+  }
+  [[nodiscard]] bool enumerated() const { return enumerated_; }
   ~LabwcProtocol() override {
+    if (enumeration_) {
+      wl_callback_destroy(enumeration_);
+    }
     if (isInitialized()) {
       if (isActive() && !finished_) {
         stop();
@@ -105,6 +180,8 @@ class LabwcProtocol final : public QWaylandClientExtensionTemplate<LabwcProtocol
 
  private:
   LabwcBackend* backend_;
+  wl_callback* enumeration_{nullptr};
+  bool enumerated_{false};
   bool finished_{false};
 };
 
@@ -122,6 +199,19 @@ LabwcBackend::LabwcBackend(QObject* parent, int maximum_protocol_version)
 }
 LabwcBackend::~LabwcBackend() { qDeleteAll(windows_); }
 void LabwcBackend::start() {
+  if (!membership_) {
+    membership_ = std::make_unique<LabwcMembership>();
+    connect(membership_.get(), &QWaylandClientExtension::activeChanged, this, [this] {
+      for (auto* window : std::as_const(windows_)) {
+        window->observe();
+      }
+      if (!membership_->isActive() && membership_->isInitialized()) {
+        membership_->destroy();
+      }
+      schedulePublish();
+    });
+    membership_->start();
+  }
   workspace_.start();
   if (!protocol_) {
     connectProtocol();
@@ -140,6 +230,7 @@ void LabwcBackend::connectProtocol() {
       return;
     }
     available_ = true;
+    protocol_->beginEnumeration();
     reconnect_timer_.stop();
     schedulePublish();
   });
@@ -264,5 +355,15 @@ void LabwcBackend::publish() {
     snapshot.capabilities.focused_output = true;
   }
   snapshot.windows = std::move(inventory);
+  if (available_ && workspace_snapshot_.connected && membership_->isActive()) {
+    QHash<QString, QString> assignments;
+    for (const auto* window : std::as_const(windows_)) {
+      if (window->observation_ && window->observation_->assignment.committed) {
+        assignments.insert(window->identifier_, *window->observation_->assignment.committed);
+      }
+    }
+    projectLabwcMembership(snapshot, assignments,
+                           protocol_->enumerated() && windows_.size() == snapshot.windows.size());
+  }
   emit snapshotReady(snapshot);
 }

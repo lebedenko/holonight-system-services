@@ -1,4 +1,5 @@
 #include "ForeignToplevelState.h"
+#include "LabwcMembership.h"
 
 #include <gtest/gtest.h>
 
@@ -132,4 +133,60 @@ TEST(LabwcWindows, FullscreenRequiresVersionTwo) {
     EXPECT_EQ(operations.contains(WindowCommand::Fullscreen), version >= 2);
     EXPECT_EQ(operations.contains(WindowCommand::Unfullscreen), version >= 2);
   }
+}
+
+TEST(LabwcWindows, AssignmentChangesOnlyOnDone) {
+  LabwcAssignment assignment;
+  assignment.assign("first", 0);
+  EXPECT_FALSE(assignment.committed);
+  assignment.commit();
+  assignment.assign("second", 0);
+  EXPECT_EQ(assignment.committed, "protocol:first");
+  assignment.commit();
+  EXPECT_EQ(assignment.committed, "protocol:second");
+  assignment.assign("second", 1);
+  assignment.commit();
+  EXPECT_EQ(assignment.committed, "");
+  assignment.assign("", 0);
+  assignment.commit();
+  EXPECT_FALSE(assignment.committed);
+}
+
+TEST(LabwcWindows, ReconcileIndependentWorkspaceAndHandleBatches) {
+  CompositorSnapshot snapshot;
+  snapshot.workspaces = {{.id = "a"}, {.id = "b"}};
+  snapshot.windows = {{.id = "1", .title = "same", .app_id = "app", .minimized = true},
+                      {.id = "2", .title = "same", .app_id = "app"}};
+  QHash<QString, QString> ids{{"1", "a"}};
+  projectLabwcMembership(snapshot, ids, true);
+  EXPECT_FALSE(snapshot.workspaces[1].occupied.has_value());
+  EXPECT_FALSE(snapshot.workspaces[0].occupied.has_value());
+  EXPECT_EQ(snapshot.windows[0].workspace_id, "a");
+  ids["2"] = "c";
+  projectLabwcMembership(snapshot, ids, true);
+  EXPECT_FALSE(snapshot.windows[1].workspace_id);
+  snapshot.workspaces.append({.id = "c"});
+  projectLabwcMembership(snapshot, ids, true);
+  EXPECT_EQ(snapshot.windows[1].workspace_id, "c");
+  EXPECT_EQ(snapshot.workspaces[0].occupied, true);
+  EXPECT_EQ(snapshot.workspaces[1].occupied, false);
+  EXPECT_EQ(snapshot.workspaces[2].occupied, true);
+  snapshot.workspaces.removeLast();
+  snapshot.workspaces[0].display_name = "renamed";
+  projectLabwcMembership(snapshot, ids, true);
+  EXPECT_FALSE(snapshot.windows[1].workspace_id);
+  EXPECT_FALSE(snapshot.workspaces[1].occupied.has_value());
+  ids["2"] = "";
+  projectLabwcMembership(snapshot, ids, true);
+  EXPECT_EQ(snapshot.workspaces[1].occupied, false);
+  EXPECT_FALSE(snapshot.windows[1].workspace_id);
+  ids["2"] = "b";
+  snapshot.windows.removeFirst();
+  projectLabwcMembership(snapshot, ids, false);
+  EXPECT_FALSE(snapshot.workspaces[0].occupied.has_value());
+  projectLabwcMembership(snapshot, ids, true);
+  EXPECT_EQ(snapshot.workspaces[0].occupied, false);
+  EXPECT_EQ(snapshot.workspaces[1].occupied, true);
+  EXPECT_FALSE(snapshot.capabilities.occupancy);
+  EXPECT_TRUE(snapshot.occupied_outputs.isEmpty());
 }

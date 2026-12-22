@@ -32,6 +32,24 @@ bool validateOperations(LabwcBackend& backend, const CompositorWindow& target, i
 void advanceProtocol(const CompositorSnapshot& snapshot, LabwcBackend& backend, QRasterWindow& window, int version,
                      QString& identifier, int& stage, const std::function<void(WindowCommand)>& request) {
   const auto* target = findWindow(snapshot, window.title());
+  if (qEnvironmentVariableIsSet("HOLONIGHT_EXPECT_MEMBERSHIP")) {
+    const bool expected = qEnvironmentVariableIntValue("HOLONIGHT_EXPECT_MEMBERSHIP") == 1;
+    if (!snapshot.capabilities.workspace_listing || !snapshot.capabilities.window_listing ||
+        snapshot.capabilities.window_workspace_membership != expected) {
+      return;
+    }
+    if (expected && target && !target->workspace_id) {
+      return;
+    }
+    for (const auto& workspace : snapshot.workspaces) {
+      const bool occupied = target && target->workspace_id == workspace.id;
+      if (workspace.occupied != (expected ? std::optional(occupied) : std::nullopt) ||
+          snapshot.capabilities.occupancy || (!expected && target && target->workspace_id)) {
+        QCoreApplication::exit(7);
+        return;
+      }
+    }
+  }
   if (stage == 0 && (target != nullptr)) {
     identifier = target->id;
     if (!validateOperations(backend, *target, version)) {

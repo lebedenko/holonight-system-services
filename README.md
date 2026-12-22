@@ -87,6 +87,11 @@ Include `<holonight_system/compositor/CompositorFactory.h>` and link `HoloNightS
 
 Snapshot window identifiers are opaque. Window inventory retains native PID/app identity, titles and fullscreen state. Activation matching remains independent of application presentation. Applications control their own content headings.
 
+The labwc backend optionally observes `holonight_workspace_membership_v1`.
+Workspace IDs come from ext-workspace. Pinned and unresolved windows have no
+exclusive ID. Incomplete assignments leave occupancy unknown. Output occupancy
+is independent and stays unavailable on labwc.
+
 Backend events and reconnects refresh snapshots, with concurrent refreshes coalesced. Disconnections publish unavailable snapshots.
 
 For compositor-only builds use `-DBUILD_AUDIO=OFF -DBUILD_STORAGE=OFF`. `-DBUILD_COMPOSITOR_WAYLAND=OFF` excludes generated Wayland protocol implementations while keeping the API and socket backends; unavailable explicit protocol backends report disconnected snapshots. Wayland implementations link directly to Qt Gui/WaylandClient and wayland-client, without a dependency on holonight-qt.
