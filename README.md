@@ -88,6 +88,7 @@ Include `<holonight_system/compositor/CompositorFactory.h>` and link `HoloNightS
 Snapshot window identifiers are opaque. Window inventory retains native PID/app identity, titles and fullscreen state. Activation matching remains independent of application presentation. Applications control their own content headings.
 
 The labwc backend optionally observes `holonight_workspace_membership_v1`.
+Version 2 also publishes the paired foreign toplevel capture ID when available. Activation continues to use the window ID.
 Workspace IDs come from ext-workspace. Pinned and unresolved windows have no
 exclusive ID. Incomplete assignments leave occupancy unknown. Output occupancy
 is independent and stays unavailable on labwc.

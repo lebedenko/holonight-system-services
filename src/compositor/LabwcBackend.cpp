@@ -17,7 +17,7 @@
 class LabwcMembership final : public QWaylandClientExtensionTemplate<LabwcMembership>,
                               public QtWayland::holonight_workspace_membership_v1 {
  public:
-  LabwcMembership() : QWaylandClientExtensionTemplate(1) {}
+  explicit LabwcMembership(int version) : QWaylandClientExtensionTemplate(version) {}
   ~LabwcMembership() override {
     if (isInitialized()) {
       destroy();
@@ -40,6 +40,9 @@ class LabwcObservation final : public QtWayland::holonight_workspace_observation
  private:
   void holonight_workspace_observation_v1_assignment(const QString& workspace, uint32_t pinned) override {
     assignment.assign(workspace, pinned);
+  }
+  void holonight_workspace_observation_v1_capture_identifier(const QString& identifier) override {
+    assignment.setCapture(identifier);
   }
   void holonight_workspace_observation_v1_done() override {
     assignment.commit();
@@ -185,8 +188,10 @@ class LabwcProtocol final : public QWaylandClientExtensionTemplate<LabwcProtocol
   bool finished_{false};
 };
 
-LabwcBackend::LabwcBackend(QObject* parent, int maximum_protocol_version)
-    : CompositorBackend(parent), maximum_protocol_version_(std::clamp(maximum_protocol_version, 1, 3)) {
+LabwcBackend::LabwcBackend(QObject* parent, int maximum_protocol_version, int membership_version)
+    : CompositorBackend(parent),
+      maximum_protocol_version_(std::clamp(maximum_protocol_version, 1, 3)),
+      membership_version_(std::clamp(membership_version, 1, 2)) {
   connect(&workspace_, &CompositorBackend::snapshotReady, this, [this](CompositorSnapshot snapshot) {
     workspace_snapshot_ = std::move(snapshot);
     schedulePublish();
@@ -200,7 +205,7 @@ LabwcBackend::LabwcBackend(QObject* parent, int maximum_protocol_version)
 LabwcBackend::~LabwcBackend() { qDeleteAll(windows_); }
 void LabwcBackend::start() {
   if (!membership_) {
-    membership_ = std::make_unique<LabwcMembership>();
+    membership_ = std::make_unique<LabwcMembership>(membership_version_);
     connect(membership_.get(), &QWaylandClientExtension::activeChanged, this, [this] {
       for (auto* window : std::as_const(windows_)) {
         window->observe();
@@ -341,6 +346,7 @@ void LabwcBackend::publish() {
           .maximized = value.maximized,
           .fullscreen = value.fullscreen,
           .operations = window->operations(),
+          .foreign_toplevel_identifier = window->observation_ ? window->observation_->assignment.capture : std::nullopt,
       });
     }
     if (const auto* active = ForeignToplevelState::active(states)) {

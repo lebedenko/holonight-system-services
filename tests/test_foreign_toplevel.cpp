@@ -137,13 +137,18 @@ TEST(LabwcWindows, FullscreenRequiresVersionTwo) {
 
 TEST(LabwcWindows, AssignmentChangesOnlyOnDone) {
   LabwcAssignment assignment;
+  assignment.setCapture("exact");
   assignment.assign("first", 0);
+  EXPECT_FALSE(assignment.capture);
   EXPECT_FALSE(assignment.committed);
   assignment.commit();
   assignment.assign("second", 0);
+  assignment.setCapture({});
+  EXPECT_EQ(assignment.capture, "exact");
   EXPECT_EQ(assignment.committed, "protocol:first");
   assignment.commit();
   EXPECT_EQ(assignment.committed, "protocol:second");
+  EXPECT_FALSE(assignment.capture);
   assignment.assign("second", 1);
   assignment.commit();
   EXPECT_EQ(assignment.committed, "");

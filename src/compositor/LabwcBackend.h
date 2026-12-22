@@ -15,7 +15,7 @@ class LabwcBackend final : public CompositorBackend {
   LabwcBackend& operator=(const LabwcBackend&) = delete;
   LabwcBackend(LabwcBackend&&) = delete;
   LabwcBackend& operator=(LabwcBackend&&) = delete;
-  explicit LabwcBackend(QObject* parent = nullptr, int maximum_protocol_version = 3);
+  explicit LabwcBackend(QObject* parent = nullptr, int maximum_protocol_version = 3, int membership_version = 2);
   ~LabwcBackend() override;
   void start() override;
   WindowCommandResult requestWindowCommand(const QString& identifier, WindowCommand command) override;
@@ -30,6 +30,7 @@ class LabwcBackend final : public CompositorBackend {
   void schedulePublish();
   void publish();
   int maximum_protocol_version_;
+  int membership_version_;
   GenericBackend workspace_;
   CompositorSnapshot workspace_snapshot_;
   std::unique_ptr<LabwcProtocol> protocol_;

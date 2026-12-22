@@ -41,6 +41,12 @@ void advanceProtocol(const CompositorSnapshot& snapshot, LabwcBackend& backend, 
     if (expected && target && !target->workspace_id) {
       return;
     }
+    if (target && qEnvironmentVariableIsSet("HOLONIGHT_EXPECT_CAPTURE") &&
+        !target->foreign_toplevel_identifier.value_or(QString{}).isEmpty() !=
+            (version > 1 && qEnvironmentVariableIntValue("HOLONIGHT_EXPECT_CAPTURE") == 1)) {
+      QCoreApplication::exit(8);
+      return;
+    }
     for (const auto& workspace : snapshot.workspaces) {
       const bool occupied = target && target->workspace_id == workspace.id;
       if (workspace.occupied != (expected ? std::optional(occupied) : std::nullopt) ||
@@ -99,7 +105,7 @@ int main(int argc, char* argv[]) {
   if (version < 1 || version > 3) {
     return 1;
   }
-  LabwcBackend backend(nullptr, version);
+  LabwcBackend backend(nullptr, version, version == 1 ? 1 : 2);
   QRasterWindow window;
   window.setTitle("labwc-version-smoke");
   window.resize(320, 200);

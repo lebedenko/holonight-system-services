@@ -11,6 +11,10 @@ struct LabwcAssignment {
   std::optional<QString> pending;
   std::optional<QString> committed;
 
+  std::optional<QString> pending_capture;
+  std::optional<QString> capture;
+
+  void setCapture(const QString& id) { pending_capture = id.isEmpty() ? std::nullopt : std::optional(id); }
   void assign(const QString& id, uint32_t pinned) {
     pending.reset();
     if (pinned == 1) {
@@ -19,7 +23,10 @@ struct LabwcAssignment {
       pending = QStringLiteral("protocol:") + id;
     }
   }
-  void commit() { committed = std::exchange(pending, std::nullopt); }
+  void commit() {
+    committed = std::exchange(pending, std::nullopt);
+    capture = std::exchange(pending_capture, std::nullopt);
+  }
 };
 
 inline void projectLabwcMembership(CompositorSnapshot& snapshot, const QHash<QString, QString>& assignments,
