@@ -145,6 +145,11 @@ class LabwcLayout final : public QtWayland::holonight_workspace_layout_v1 {
       : QtWayland::holonight_workspace_layout_v1(backend.membership_->subscribe_layout()), backend_(backend) {}
   ~LabwcLayout() override { destroy(); }
 
+  // A restore layout can finish before the foreign toplevel commits its
+  // unminimized state. Always filter the latest complete batch, never the
+  // previously filtered result. Unsubscribing discards the batch.
+  void revalidate() { backend_.commitLayout(latest_, latest_capabilities_); }
+
  private:
   void holonight_workspace_layout_v1_output(int32_t x, int32_t y, int32_t width, int32_t height) override {
     if (width > 0 && height > 0) {
@@ -185,12 +190,16 @@ class LabwcLayout final : public QtWayland::holonight_workspace_layout_v1 {
     }
   }
   void holonight_workspace_layout_v1_done() override {
-    backend_.commitLayout(std::exchange(pending_, {}), std::exchange(capabilities_, {}));
+    latest_ = std::exchange(pending_, {});
+    latest_capabilities_ = std::exchange(capabilities_, {});
+    revalidate();
   }
   QString last_window_;
   PlacementCapabilities capabilities_;
   LabwcBackend& backend_;
   WorkspaceLayout pending_;
+  WorkspaceLayout latest_;
+  PlacementCapabilities latest_capabilities_;
 };
 
 void LabwcBackend::setLayoutSubscribed(bool subscribed) {
@@ -206,7 +215,7 @@ void LabwcBackend::reconcileLayout() {
   } else if (!subscription_) {
     subscription_ = std::make_unique<LabwcLayout>(*this);
   } else {
-    commitLayout(layout_, capabilities_);
+    subscription_->revalidate();
   }
 }
 
