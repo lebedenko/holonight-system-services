@@ -373,20 +373,146 @@ TEST_F(UDisksTest, MountReplyForRemovedVolumeCannotNavigateUsingStalePath) {
   EXPECT_TRUE(result.mountPath.isEmpty());
 }
 
+TEST_F(UDisksTest, DriveMediaEnumerationAndRefreshAgree) {
+  const QStringList cards{"flash_sd", "flash_mmc"};
+  struct Fixture {
+    QString media;
+    QStringList compatible;
+    bool removableMedia;
+    bool present;
+    bool optical;
+    std::optional<int> rate;
+  };
+  const QList<Fixture> fixtures{
+      {
+          .media = "thumb",
+          .compatible = {"thumb"},
+          .removableMedia = false,
+          .present = true,
+          .optical = false,
+          .rate = -1,
+      },
+      {.media = {}, .compatible = {}, .removableMedia = false, .present = true, .optical = false, .rate = 5400},
+      {.media = {}, .compatible = {}, .removableMedia = false, .present = true, .optical = false, .rate = -1},
+      {.media = {}, .compatible = {}, .removableMedia = false, .present = true, .optical = false, .rate = 0},
+      {.media = {}, .compatible = {}, .removableMedia = false, .present = true, .optical = false, .rate = {}},
+      {.media = {}, .compatible = cards, .removableMedia = true, .present = false, .optical = false, .rate = {}},
+      {.media = "flash_mmc", .compatible = cards, .removableMedia = true, .present = true, .optical = false, .rate = 0},
+      {
+          .media = "optical_cd",
+          .compatible = {"optical_cd", "optical_dvd"},
+          .removableMedia = true,
+          .present = true,
+          .optical = true,
+          .rate = {},
+      },
+      {.media = {}, .compatible = {}, .removableMedia = true, .present = true, .optical = true, .rate = {}},
+  };
+  auto apply = [&](const Fixture& f) {
+    QVariantMap props{
+        {"Media", f.media},
+        {"MediaCompatibility", f.compatible},
+        {"MediaRemovable", f.removableMedia},
+        {"MediaAvailable", f.present},
+        {"Removable", true},
+        {"ConnectionBus", "usb"},
+        {"Optical", f.optical},
+    };
+    if (f.rate) {
+      props["RotationRate"] = *f.rate;
+    }
+    fake.objects[QDBusObjectPath(drivePath)][driveInterface] = props;
+    return props;
+  };
+  for (qsizetype i = 0; i < fixtures.size(); ++i) {
+    apply(fixtures[i]);
+    UDisks2Backend backend(QDBusConnection::sessionBus(), service);
+    StorageController controller(&backend);
+    auto* model = controller.drives();
+    ASSERT_TRUE(QTest::qWaitFor([&] { return model->rowCount() == 1; }));
+    const QPersistentModelIndex index(model->index(0));
+    StorageDrive expected;
+    expected.id = model->items().first().id;
+    expected.connectionBus = "usb";
+    expected.removable = true;
+    QSignalSpy changes(model, &QAbstractItemModel::dataChanged);
+    for (int step : {0, 1}) {
+      const auto& f = fixtures[(i + step) % fixtures.size()];
+      if (step != 0) {
+        auto signal = QDBusMessage::createSignal(drivePath, "org.freedesktop.DBus.Properties", "PropertiesChanged");
+        signal << driveInterface << apply(f) << QStringList{};
+        bus.send(signal);
+        ASSERT_TRUE(QTest::qWaitFor([&] { return !changes.empty(); }));
+      }
+      expected.media = f.media;
+      expected.mediaCompatibility = f.compatible;
+      expected.mediaRemovable = f.removableMedia;
+      expected.mediaPresent = f.present;
+      expected.optical = f.optical;
+      expected.rotationRate = f.rate;
+      ASSERT_EQ(model->rowCount(), 1);
+      EXPECT_EQ(model->items().first(), expected);
+      EXPECT_EQ(index.data(StorageDriveModel::IdRole), expected.id);
+      EXPECT_EQ(index.data(StorageDriveModel::MediaRole), f.media);
+      EXPECT_EQ(index.data(StorageDriveModel::MediaCompatibilityRole), f.compatible);
+      EXPECT_EQ(index.data(StorageDriveModel::ConnectionBusRole), expected.connectionBus);
+      EXPECT_TRUE(index.data(StorageDriveModel::RemovableRole).toBool());
+      EXPECT_EQ(index.data(StorageDriveModel::MediaPresentRole), f.present);
+      EXPECT_EQ(index.data(StorageDriveModel::MediaRemovableRole), f.removableMedia);
+      EXPECT_EQ(index.data(StorageDriveModel::OpticalRole), f.optical);
+      EXPECT_EQ(index.data(StorageDriveModel::RotationRateRole), f.rate ? QVariant(*f.rate) : QVariant{});
+    }
+  }
+}
+
+TEST_F(UDisksTest, IndividualDrivePropertiesNotifyTheExistingRow) {
+  UDisks2Backend backend(QDBusConnection::sessionBus(), service);
+  StorageController controller(&backend);
+  auto* model = controller.drives();
+  ASSERT_TRUE(QTest::qWaitFor([&] { return model->rowCount() == 1; }));
+  const QPersistentModelIndex index(model->index(0));
+  auto expected = model->items().first();
+  QSignalSpy changes(model, &QAbstractItemModel::dataChanged);
+  auto update = [&](const QString& property, int role, const QVariant& value) {
+    changes.clear();
+    fake.objects[QDBusObjectPath(drivePath)][driveInterface][property] = value;
+    auto signal = QDBusMessage::createSignal(drivePath, "org.freedesktop.DBus.Properties", "PropertiesChanged");
+    signal << driveInterface << QVariantMap{{property, value}} << QStringList{};
+    bus.send(signal);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return !changes.isEmpty(); }));
+    ASSERT_EQ(model->rowCount(), 1);
+    EXPECT_EQ(index.data(role), value);
+    EXPECT_EQ(model->items().first(), expected);
+  };
+  expected.connectionBus = "sata";
+  update("ConnectionBus", StorageDriveModel::ConnectionBusRole, expected.connectionBus);
+  expected.removable = false;
+  update("Removable", StorageDriveModel::RemovableRole, expected.removable);
+  expected.mediaRemovable = true;
+  update("MediaRemovable", StorageDriveModel::MediaRemovableRole, expected.mediaRemovable);
+  expected.mediaPresent = false;
+  update("MediaAvailable", StorageDriveModel::MediaPresentRole, expected.mediaPresent);
+  expected.mediaCompatibility = {"optical_cd"};
+  update("MediaCompatibility", StorageDriveModel::MediaCompatibilityRole, expected.mediaCompatibility);
+  expected.media = "optical_cd";
+  update("Media", StorageDriveModel::MediaRole, expected.media);
+  expected.optical = true;
+  update("Optical", StorageDriveModel::OpticalRole, expected.optical);
+}
+
 TEST_F(UDisksTest, RotationRatePreservesAbsenceAndUpdatesStableRows) {
-  fake.objects[QDBusObjectPath(drivePath)][driveInterface]["RotationRate"] = 0;
   UDisks2Backend backend(QDBusConnection::sessionBus(), service);
   StorageController c(&backend);
   ASSERT_TRUE(QTest::qWaitFor([&] { return c.available(); }));
   auto* model = c.drives();
   const QPersistentModelIndex index(model->index(0));
   const auto id = model->items().first().id;
-  EXPECT_EQ(model->items().first().rotationRate, 0);
+  EXPECT_FALSE(model->items().first().rotationRate);
   EXPECT_EQ(model->roleNames().value(StorageDriveModel::RotationRateRole), "rotationRate");
-  EXPECT_EQ(index.data(StorageDriveModel::RotationRateRole).toInt(), 0);
+  EXPECT_FALSE(index.data(StorageDriveModel::RotationRateRole).isValid());
   QSignalSpy changes(model, &QAbstractItemModel::dataChanged);
   auto& props = fake.objects[QDBusObjectPath(drivePath)][driveInterface];
-  for (int rate : {-1, 7200, 0}) {
+  for (int rate : {-1, 0, 5400}) {
     props["RotationRate"] = rate;
     auto signal = QDBusMessage::createSignal(drivePath, "org.freedesktop.DBus.Properties", "PropertiesChanged");
     signal << driveInterface << QVariantMap{{"RotationRate", rate}} << QStringList{};
@@ -396,7 +522,9 @@ TEST_F(UDisksTest, RotationRatePreservesAbsenceAndUpdatesStableRows) {
     EXPECT_EQ(model->items().first().id, id);
     EXPECT_EQ(model->rowCount(), 1);
   }
-  props.remove("RotationRate");
+  fake.holdSnapshots = true;
+  fake.changed();
+  ASSERT_TRUE(QTest::qWaitFor([&] { return !fake.pendingSnapshots.isEmpty(); }));
   auto signal = QDBusMessage::createSignal(drivePath, "org.freedesktop.DBus.Properties", "PropertiesChanged");
   signal << driveInterface << QVariantMap{} << QStringList{"RotationRate"};
   bus.send(signal);
@@ -404,6 +532,16 @@ TEST_F(UDisksTest, RotationRatePreservesAbsenceAndUpdatesStableRows) {
   EXPECT_FALSE(index.data(StorageDriveModel::RotationRateRole).isValid());
   EXPECT_TRUE(index.isValid());
   EXPECT_EQ(changes.count(), 4);
+  fake.replySnapshot(fake.pendingSnapshots.takeFirst(), fake.objects);
+  ASSERT_TRUE(QTest::qWaitFor([&] { return !fake.pendingSnapshots.isEmpty(); }));
+  EXPECT_FALSE(index.data(StorageDriveModel::RotationRateRole).isValid());
+  props["RotationRate"] = 7200;
+  fake.replySnapshot(fake.pendingSnapshots.takeFirst(), fake.objects);
+  ASSERT_TRUE(QTest::qWaitFor([&] { return index.data(StorageDriveModel::RotationRateRole).toInt() == 7200; }));
+  fake.holdSnapshots = false;
+  props["RotationRate"] = "bad";
+  fake.changed();
+  ASSERT_TRUE(QTest::qWaitFor([&] { return !index.data(StorageDriveModel::RotationRateRole).isValid(); }));
 }
 
 // NOLINTEND(readability-identifier-length)
