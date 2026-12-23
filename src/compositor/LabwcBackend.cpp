@@ -126,11 +126,79 @@ class LabwcWindow final : public QtWayland::zwlr_foreign_toplevel_handle_v1 {
 
  private:
   friend class LabwcBackend;
+  friend class LabwcLayout;
   std::unique_ptr<LabwcObservation> observation_;
   ForeignToplevelState state_;
   QString identifier_{QUuid::createUuid().toString(QUuid::WithoutBraces)};
   LabwcBackend* backend_;
 };
+
+class LabwcLayout final : public QtWayland::holonight_workspace_layout_v1 {
+ public:
+  explicit LabwcLayout(LabwcBackend& backend)
+      : QtWayland::holonight_workspace_layout_v1(backend.membership_->subscribe_layout()), backend_(backend) {}
+  ~LabwcLayout() override { destroy(); }
+
+ private:
+  void holonight_workspace_layout_v1_output(int32_t x, int32_t y, int32_t width, int32_t height) override {
+    if (width > 0 && height > 0) {
+      pending_.outputs.append(QRectF(x, y, width, height));
+    }
+  }
+  void holonight_workspace_layout_v1_window(struct ::holonight_workspace_observation_v1* observation,
+                                            const QString& workspace, int32_t x, int32_t y, int32_t width,
+                                            int32_t height) override {
+    if (!observation || workspace.isEmpty() || width <= 0 || height <= 0) {
+      return;
+    }
+    for (const auto* window : std::as_const(backend_.windows_)) {
+      const auto& obs = window->observation_;
+      if (obs && obs->isInitialized() && obs->object() == observation) {
+        pending_.windows.append(
+            {window->identifier_, QStringLiteral("protocol:") + workspace, QRectF(x, y, width, height)});
+        return;
+      }
+    }
+  }
+  void holonight_workspace_layout_v1_done() override { backend_.commitLayout(std::exchange(pending_, {})); }
+  LabwcBackend& backend_;
+  WorkspaceLayout pending_;
+};
+
+void LabwcBackend::setLayoutSubscribed(bool subscribed) {
+  layout_requested_ = subscribed;
+  reconcileLayout();
+}
+
+void LabwcBackend::reconcileLayout() {
+  if (!layout_requested_ || !available_ || !workspace_snapshot_.connected || !membership_ || !membership_->isActive() ||
+      membership_->QWaylandClientExtension::version() < 4) {
+    subscription_.reset();
+    commitLayout({});
+  } else if (!subscription_) {
+    subscription_ = std::make_unique<LabwcLayout>(*this);
+  } else {
+    commitLayout(layout_);
+  }
+}
+
+void LabwcBackend::commitLayout(WorkspaceLayout layout) {
+  // Revalidate both at done and on inventory changes. Objects can disappear
+  // between the two independent protocol streams.
+  layout.windows.removeIf([&](const WorkspacePlacement& placement) {
+    return layout.outputs.isEmpty() ||
+           !std::ranges::contains(workspace_snapshot_.workspaces, placement.workspace_id, &CompositorWorkspace::id) ||
+           !std::ranges::any_of(windows_, [&](const LabwcWindow* window) {
+             return window->identifier_ == placement.window_id && window->state_.ready &&
+                    !window->state_.committed.minimized && window->observation_ &&
+                    window->observation_->assignment.committed == placement.workspace_id;
+           });
+  });
+  if (layout_ != layout) {
+    layout_ = std::move(layout);
+    emit layoutEvents.changed();
+  }
+}
 
 class LabwcProtocol final : public QWaylandClientExtensionTemplate<LabwcProtocol>,
                             public QtWayland::zwlr_foreign_toplevel_manager_v1 {
@@ -194,7 +262,7 @@ class LabwcProtocol final : public QWaylandClientExtensionTemplate<LabwcProtocol
 LabwcBackend::LabwcBackend(QObject* parent, int maximum_protocol_version, int membership_version)
     : CompositorBackend(parent),
       maximum_protocol_version_(std::clamp(maximum_protocol_version, 1, 3)),
-      membership_version_(std::clamp(membership_version, 1, 3)) {
+      membership_version_(std::clamp(membership_version, 1, 4)) {
   connect(&workspace_, &CompositorBackend::snapshotReady, this, [this](CompositorSnapshot snapshot) {
     workspace_snapshot_ = std::move(snapshot);
     schedulePublish();
@@ -214,6 +282,7 @@ void LabwcBackend::start() {
         window->observe();
       }
       if (!membership_->isActive() && membership_->isInitialized()) {
+        reconcileLayout();
         membership_->destroy();
       }
       schedulePublish();
@@ -282,6 +351,7 @@ void LabwcBackend::connectProtocol() {
 }
 void LabwcBackend::protocolFinished() {
   available_ = false;
+  reconcileLayout();
   qDeleteAll(windows_);
   windows_.clear();
   schedulePublish();
@@ -402,5 +472,6 @@ void LabwcBackend::publish() {
     projectLabwcMembership(snapshot, assignments,
                            protocol_->enumerated() && windows_.size() == snapshot.windows.size());
   }
+  reconcileLayout();
   emit snapshotReady(snapshot);
 }

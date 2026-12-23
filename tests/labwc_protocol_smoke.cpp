@@ -68,7 +68,7 @@ void advanceProtocol(const CompositorSnapshot& snapshot, LabwcBackend& backend, 
   };
   if (stage == 0 && (target != nullptr)) {
     if (qEnvironmentVariableIsSet("HOLONIGHT_EXPECT_MOVES") &&
-        backend.workspaceMovesAvailable() != (version == 3 && qEnvironmentVariableIntValue("HOLONIGHT_EXPECT_MOVES"))) {
+        backend.workspaceMovesAvailable() != (version >= 3 && qEnvironmentVariableIntValue("HOLONIGHT_EXPECT_MOVES"))) {
       QCoreApplication::exit(10);
       return;
     }
@@ -134,6 +134,7 @@ void advanceProtocol(const CompositorSnapshot& snapshot, LabwcBackend& backend, 
       QCoreApplication::exit(12);
       return;
     }
+    stage = 11;
     std::println("labwc negotiated protocol v{}: inventory, commands and stale IDs passed", version);
     QCoreApplication::exit(0);
   }
@@ -144,10 +145,10 @@ int main(int argc, char* argv[]) {
   QGuiApplication app(argc, argv);
   QGuiApplication::setQuitOnLastWindowClosed(false);
   const int version = QCoreApplication::arguments().value(1).toInt();
-  if (version < 1 || version > 3) {
+  if (version < 1 || version > 4) {
     return 1;
   }
-  LabwcBackend backend(nullptr, version, version);
+  LabwcBackend backend(nullptr, std::min(version, 3), version);
   auto* mover = qobject_cast<WorkspaceWindowMover*>(&backend);
   if (!mover || mover->workspaceMovesAvailable() || mover->requestWorkspaceMove("missing", "a", "b")) {
     return 9;
@@ -162,9 +163,50 @@ int main(int argc, char* argv[]) {
       QCoreApplication::exit(2);
     }
   };
+  auto* provider = qobject_cast<WorkspaceLayoutProvider*>(&backend);
+  if (!provider || !provider->workspaceLayout().outputs.isEmpty()) {
+    return 13;
+  }
+  const bool spatial = version == 4 && qEnvironmentVariableIntValue("HOLONIGHT_EXPECT_MEMBERSHIP") == 1;
+  bool resubscribed = false;
+  CompositorSnapshot latest;
+  const auto advance = [&] {
+    const auto layout = provider->workspaceLayout();
+    if (!spatial && (!layout.outputs.isEmpty() || !layout.windows.isEmpty())) {
+      QCoreApplication::exit(14);
+      return;
+    }
+    const auto* target = findWindow(latest, window.title());
+    if (spatial) {
+      if (layout.outputs.size() != qEnvironmentVariableIntValue("WLR_HEADLESS_OUTPUTS")) {
+        return;
+      }
+      if (target && !target->minimized) {
+        if (layout.windows.size() != 1 || layout.windows.first().window_id != target->id ||
+            layout.windows.first().workspace_id != target->workspace_id || !layout.windows.first().rect.isValid()) {
+          return;
+        }
+        if (!resubscribed) {
+          resubscribed = true;
+          provider->setLayoutSubscribed(false);
+          if (!provider->workspaceLayout().windows.isEmpty() || !provider->workspaceLayout().outputs.isEmpty()) {
+            QCoreApplication::exit(15);
+          }
+          provider->setLayoutSubscribed(true);
+          return;
+        }
+      } else if (!layout.windows.isEmpty()) {
+        return;
+      }
+    }
+    advanceProtocol(latest, backend, window, version, identifier, stage, request);
+  };
+  QObject::connect(&provider->layoutEvents, &WorkspaceLayoutEvents::changed, &app, advance, Qt::QueuedConnection);
   QObject::connect(&backend, &CompositorBackend::snapshotReady, &app, [&](const CompositorSnapshot& snapshot) {
-    advanceProtocol(snapshot, backend, window, version, identifier, stage, request);
+    latest = snapshot;
+    advance();
   });
+  provider->setLayoutSubscribed(true);
   QTimer::singleShot(12000, &app, [&] { QCoreApplication::exit(6); });
   backend.start();
   window.show();

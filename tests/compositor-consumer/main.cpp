@@ -2,6 +2,7 @@
 
 #include <holonight_system/compositor/CompositorFactory.h>
 #include <holonight_system/compositor/SwayInputObserver.h>
+#include <holonight_system/compositor/WorkspaceLayoutProvider.h>
 #include <holonight_system/compositor/WorkspaceWindowMover.h>
 int main(int argc, char** argv) {
   QCoreApplication app(argc, argv);
@@ -10,7 +11,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   auto backend = createCompositorBackend(QStringLiteral("unsupported"));
-  if (qobject_cast<WorkspaceWindowMover*>(backend.get())) {
+  if (qobject_cast<WorkspaceLayoutProvider*>(backend.get()) || qobject_cast<WorkspaceWindowMover*>(backend.get())) {
     return 2;
   }
   bool reported_unavailable = false;
