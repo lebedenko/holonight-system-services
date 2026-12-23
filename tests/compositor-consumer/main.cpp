@@ -1,12 +1,14 @@
 #include <QCoreApplication>
 
 #include <holonight_system/compositor/CompositorFactory.h>
+#include <holonight_system/compositor/OutputArrangement.h>
 #include <holonight_system/compositor/SwayInputObserver.h>
 #include <holonight_system/compositor/WorkspaceLayoutProvider.h>
 #include <holonight_system/compositor/WorkspaceWindowMover.h>
 #include <holonight_system/compositor/WorkspaceWindowPlacer.h>
 int main(int argc, char** argv) {
   QCoreApplication app(argc, argv);
+  if (OutputArrangement::create(&app)) return 3;
   const HoloNight::System::SwayInputObserver input;
   if (!input.layoutName().isEmpty()) {
     return 1;

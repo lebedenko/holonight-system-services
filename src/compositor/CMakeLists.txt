@@ -1,7 +1,7 @@
 find_package(Qt6 6.11 REQUIRED COMPONENTS Network)
 file(GLOB public_headers CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/include/holonight_system/compositor/*.h")
 add_library(holonight_system_compositor STATIC ${public_headers}
-  CompositorFactory.cpp WindowActivation.cpp HyprlandBackend.cpp HyprlandBackend.h
+  CompositorFactory.cpp OutputArrangement.cpp WindowActivation.cpp HyprlandBackend.cpp HyprlandBackend.h
   HyprlandIpc.cpp HyprlandIpc.h HyprlandIpcClient.cpp HyprlandIpcClient.h
   SwayBackend.cpp SwayBackend.h SwayIpc.cpp SwayIpc.h SwayInputObserver.cpp)
 add_library(HoloNightSystem::Compositor ALIAS holonight_system_compositor)
@@ -24,6 +24,7 @@ if(BUILD_COMPOSITOR_WAYLAND)
   # Generated Qt/Wayland declarations follow their upstream naming and ABI.
   target_include_directories(holonight_system_compositor SYSTEM PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
   qt6_generate_wayland_protocol_client_sources(holonight_system_compositor FILES
+    ${PROJECT_SOURCE_DIR}/protocols/holonight-output-layout-v1.xml
     ${PROJECT_SOURCE_DIR}/protocols/holonight-workspace-membership-v1.xml
     ${PROJECT_SOURCE_DIR}/protocols/ext-workspace-v1.xml
     ${PROJECT_SOURCE_DIR}/protocols/wlr-foreign-toplevel-management-unstable-v1.xml)
