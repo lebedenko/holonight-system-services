@@ -4,6 +4,7 @@
 #include <QRasterWindow>
 #include <QTimer>
 
+#include <algorithm>
 #include <functional>
 #include <print>
 
@@ -56,7 +57,21 @@ void advanceProtocol(const CompositorSnapshot& snapshot, LabwcBackend& backend, 
       }
     }
   }
+  const auto& workspaces = snapshot.workspaces;
+  const auto active = std::ranges::find(workspaces, true, &CompositorWorkspace::active);
+  const auto inactive = std::ranges::find(workspaces, false, &CompositorWorkspace::active);
+  const auto move = [&](bool back) {
+    if (active == workspaces.end() || inactive == workspaces.end() ||
+        !backend.requestWorkspaceMove(identifier, back ? inactive->id : active->id, back ? active->id : inactive->id)) {
+      QCoreApplication::exit(11);
+    }
+  };
   if (stage == 0 && (target != nullptr)) {
+    if (qEnvironmentVariableIsSet("HOLONIGHT_EXPECT_MOVES") &&
+        backend.workspaceMovesAvailable() != (version == 3 && qEnvironmentVariableIntValue("HOLONIGHT_EXPECT_MOVES"))) {
+      QCoreApplication::exit(10);
+      return;
+    }
     identifier = target->id;
     if (!validateOperations(backend, *target, version)) {
       return;
@@ -71,6 +86,19 @@ void advanceProtocol(const CompositorSnapshot& snapshot, LabwcBackend& backend, 
     stage = 3;
     request(WindowCommand::Maximize);
   } else if (stage == 3 && (target != nullptr) && target->maximized) {
+    if (backend.workspaceMovesAvailable()) {
+      stage = 8;
+      move(false);
+    } else {
+      stage = 4;
+      request(WindowCommand::Unmaximize);
+    }
+  } else if (stage == 8 && target && target->maximized && inactive != workspaces.end() &&
+             target->workspace_id == inactive->id) {
+    stage = 9;
+    move(true);
+  } else if (stage == 9 && target && target->maximized && active != workspaces.end() &&
+             target->workspace_id == active->id) {
     stage = 4;
     request(WindowCommand::Unmaximize);
   } else if (stage == 4 && (target != nullptr) && !target->maximized) {
@@ -82,6 +110,15 @@ void advanceProtocol(const CompositorSnapshot& snapshot, LabwcBackend& backend, 
       request(WindowCommand::Close);
     }
   } else if (stage == 5 && (target != nullptr) && target->fullscreen) {
+    if (backend.workspaceMovesAvailable()) {
+      stage = 10;
+      move(false);
+    } else {
+      stage = 6;
+      request(WindowCommand::Unfullscreen);
+    }
+  } else if (stage == 10 && target && target->fullscreen && inactive != workspaces.end() &&
+             target->workspace_id == inactive->id) {
     stage = 6;
     request(WindowCommand::Unfullscreen);
   } else if (stage == 6 && (target != nullptr) && !target->fullscreen) {
@@ -90,6 +127,11 @@ void advanceProtocol(const CompositorSnapshot& snapshot, LabwcBackend& backend, 
   } else if (stage == 7 && (target == nullptr)) {
     if (backend.requestWindowCommand(identifier, WindowCommand::Activate) != WindowCommandResult::InvalidWindow) {
       QCoreApplication::exit(5);
+      return;
+    }
+    if (backend.workspaceMovesAvailable() && active != workspaces.end() && inactive != workspaces.end() &&
+        backend.requestWorkspaceMove(identifier, inactive->id, active->id)) {
+      QCoreApplication::exit(12);
       return;
     }
     std::println("labwc negotiated protocol v{}: inventory, commands and stale IDs passed", version);
@@ -105,7 +147,11 @@ int main(int argc, char* argv[]) {
   if (version < 1 || version > 3) {
     return 1;
   }
-  LabwcBackend backend(nullptr, version, version == 1 ? 1 : 2);
+  LabwcBackend backend(nullptr, version, version);
+  auto* mover = qobject_cast<WorkspaceWindowMover*>(&backend);
+  if (!mover || mover->workspaceMovesAvailable() || mover->requestWorkspaceMove("missing", "a", "b")) {
+    return 9;
+  }
   QRasterWindow window;
   window.setTitle("labwc-version-smoke");
   window.resize(320, 200);

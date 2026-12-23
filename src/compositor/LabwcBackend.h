@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GenericBackend.h"
+#include "WorkspaceWindowMover.h"
 #include "qwayland-wlr-foreign-toplevel-management-unstable-v1.h"
 
 class LabwcProtocol;
@@ -8,15 +9,18 @@ class LabwcMembership;
 class LabwcObservation;
 class LabwcWindow;
 
-class LabwcBackend final : public CompositorBackend {
+class LabwcBackend final : public CompositorBackend, public WorkspaceWindowMover {
   Q_OBJECT
+  Q_INTERFACES(WorkspaceWindowMover)
  public:
   LabwcBackend(const LabwcBackend&) = delete;
   LabwcBackend& operator=(const LabwcBackend&) = delete;
   LabwcBackend(LabwcBackend&&) = delete;
   LabwcBackend& operator=(LabwcBackend&&) = delete;
-  explicit LabwcBackend(QObject* parent = nullptr, int maximum_protocol_version = 3, int membership_version = 2);
+  explicit LabwcBackend(QObject* parent = nullptr, int maximum_protocol_version = 3, int membership_version = 3);
   ~LabwcBackend() override;
+  [[nodiscard]] bool workspaceMovesAvailable() const override;
+  quint32 requestWorkspaceMove(const QString& window, const QString& source, const QString& destination) override;
   void start() override;
   WindowCommandResult requestWindowCommand(const QString& identifier, WindowCommand command) override;
   void activateWorkspace(const QString& identifier) override;
@@ -31,6 +35,7 @@ class LabwcBackend final : public CompositorBackend {
   void publish();
   int maximum_protocol_version_;
   int membership_version_;
+  quint32 move_serial_{0};
   GenericBackend workspace_;
   CompositorSnapshot workspace_snapshot_;
   std::unique_ptr<LabwcProtocol> protocol_;

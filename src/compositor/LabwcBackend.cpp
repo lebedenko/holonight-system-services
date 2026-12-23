@@ -48,6 +48,9 @@ class LabwcObservation final : public QtWayland::holonight_workspace_observation
     assignment.commit();
     backend_->schedulePublish();
   }
+  void holonight_workspace_observation_v1_move_rejected(uint32_t serial) override {
+    emit backend_->moveEvents.rejected(serial);
+  }
   void holonight_workspace_observation_v1_closed() override {
     assignment = {};
     destroy();
@@ -191,7 +194,7 @@ class LabwcProtocol final : public QWaylandClientExtensionTemplate<LabwcProtocol
 LabwcBackend::LabwcBackend(QObject* parent, int maximum_protocol_version, int membership_version)
     : CompositorBackend(parent),
       maximum_protocol_version_(std::clamp(maximum_protocol_version, 1, 3)),
-      membership_version_(std::clamp(membership_version, 1, 2)) {
+      membership_version_(std::clamp(membership_version, 1, 3)) {
   connect(&workspace_, &CompositorBackend::snapshotReady, this, [this](CompositorSnapshot snapshot) {
     workspace_snapshot_ = std::move(snapshot);
     schedulePublish();
@@ -222,6 +225,34 @@ void LabwcBackend::start() {
     connectProtocol();
   }
 }
+bool LabwcBackend::workspaceMovesAvailable() const {
+  return available_ && workspace_snapshot_.connected && membership_ && membership_->isActive() &&
+         membership_->QWaylandClientExtension::version() >= 3;
+}
+
+quint32 LabwcBackend::requestWorkspaceMove(const QString& window, const QString& source, const QString& destination) {
+  const auto prefix = QStringLiteral("protocol:");
+  const auto known = [&](const QString& id) {
+    return id.startsWith(prefix) && id.size() > prefix.size() &&
+           std::ranges::contains(workspace_snapshot_.workspaces, id, &CompositorWorkspace::id);
+  };
+  if (!workspaceMovesAvailable() || source == destination || !known(source) || !known(destination)) {
+    return 0;
+  }
+  for (auto* candidate : std::as_const(windows_)) {
+    auto* observation = candidate->observation_.get();
+    if (candidate->identifier_ == window && candidate->state_.ready && observation && observation->isInitialized() &&
+        observation->assignment.committed == source) {
+      if (++move_serial_ == 0) {
+        ++move_serial_;
+      }
+      observation->move_to_workspace(source.mid(prefix.size()), destination.mid(prefix.size()), move_serial_);
+      return move_serial_;
+    }
+  }
+  return 0;
+}
+
 void LabwcBackend::activateWorkspace(const QString& identifier) { workspace_.activateWorkspace(identifier); }
 void LabwcBackend::connectProtocol() {
   qDeleteAll(windows_);
