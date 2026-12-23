@@ -145,7 +145,7 @@ int main(int argc, char* argv[]) {
   QGuiApplication app(argc, argv);
   QGuiApplication::setQuitOnLastWindowClosed(false);
   const int version = QCoreApplication::arguments().value(1).toInt();
-  if (version < 1 || version > 4) {
+  if (version < 1 || version > 5) {
     return 1;
   }
   LabwcBackend backend(nullptr, std::min(version, 3), version);
@@ -167,7 +167,7 @@ int main(int argc, char* argv[]) {
   if (!provider || !provider->workspaceLayout().outputs.isEmpty()) {
     return 13;
   }
-  const bool spatial = version == 4 && qEnvironmentVariableIntValue("HOLONIGHT_EXPECT_MEMBERSHIP") == 1;
+  const bool spatial = version >= 4 && qEnvironmentVariableIntValue("HOLONIGHT_EXPECT_MEMBERSHIP") == 1;
   bool resubscribed = false;
   CompositorSnapshot latest;
   const auto advance = [&] {

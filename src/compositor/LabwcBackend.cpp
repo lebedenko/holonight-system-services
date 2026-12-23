@@ -51,6 +51,12 @@ class LabwcObservation final : public QtWayland::holonight_workspace_observation
   void holonight_workspace_observation_v1_move_rejected(uint32_t serial) override {
     emit backend_->moveEvents.rejected(serial);
   }
+  void holonight_workspace_observation_v1_placed(uint32_t serial) override {
+    emit backend_->placementEvents.finished(serial, true);
+  }
+  void holonight_workspace_observation_v1_placement_rejected(uint32_t serial) override {
+    emit backend_->placementEvents.finished(serial, false);
+  }
   void holonight_workspace_observation_v1_closed() override {
     assignment = {};
     destroy();
@@ -148,19 +154,41 @@ class LabwcLayout final : public QtWayland::holonight_workspace_layout_v1 {
   void holonight_workspace_layout_v1_window(struct ::holonight_workspace_observation_v1* observation,
                                             const QString& workspace, int32_t x, int32_t y, int32_t width,
                                             int32_t height) override {
+    last_window_.clear();
     if (!observation || workspace.isEmpty() || width <= 0 || height <= 0) {
       return;
     }
     for (const auto* window : std::as_const(backend_.windows_)) {
       const auto& obs = window->observation_;
       if (obs && obs->isInitialized() && obs->object() == observation) {
+        last_window_ = window->identifier_;
         pending_.windows.append(
             {window->identifier_, QStringLiteral("protocol:") + workspace, QRectF(x, y, width, height)});
         return;
       }
     }
   }
-  void holonight_workspace_layout_v1_done() override { backend_.commitLayout(std::exchange(pending_, {})); }
+  void holonight_workspace_layout_v1_output_details(uint32_t id, uint32_t topology, int32_t x, int32_t y, int32_t width,
+                                                    int32_t height) override {
+    capabilities_.topology = topology;
+    capabilities_.outputs.append({id, QRectF(x, y, width, height)});
+  }
+  void holonight_workspace_layout_v1_placement_policy(uint32_t mode) override {
+    if (!last_window_.isEmpty() && mode <= static_cast<quint32>(PlacementPolicy::Tiled)) {
+      capabilities_.policies.insert(last_window_, static_cast<PlacementPolicy>(mode));
+    }
+  }
+  void holonight_workspace_layout_v1_tile_target(uint32_t output, int32_t x, int32_t y, int32_t width,
+                                                 int32_t height) override {
+    if (capabilities_.policies.value(last_window_) == PlacementPolicy::Tiled && width > 0 && height > 0) {
+      capabilities_.tile_targets[last_window_].insert(output, QRectF(x, y, width, height));
+    }
+  }
+  void holonight_workspace_layout_v1_done() override {
+    backend_.commitLayout(std::exchange(pending_, {}), std::exchange(capabilities_, {}));
+  }
+  QString last_window_;
+  PlacementCapabilities capabilities_;
   LabwcBackend& backend_;
   WorkspaceLayout pending_;
 };
@@ -178,11 +206,11 @@ void LabwcBackend::reconcileLayout() {
   } else if (!subscription_) {
     subscription_ = std::make_unique<LabwcLayout>(*this);
   } else {
-    commitLayout(layout_);
+    commitLayout(layout_, capabilities_);
   }
 }
 
-void LabwcBackend::commitLayout(WorkspaceLayout layout) {
+void LabwcBackend::commitLayout(WorkspaceLayout layout, PlacementCapabilities capabilities) {
   // Revalidate both at done and on inventory changes. Objects can disappear
   // between the two independent protocol streams.
   layout.windows.removeIf([&](const WorkspacePlacement& placement) {
@@ -194,7 +222,14 @@ void LabwcBackend::commitLayout(WorkspaceLayout layout) {
                     window->observation_->assignment.committed == placement.workspace_id;
            });
   });
-  if (layout_ != layout) {
+  if (capabilities.outputs.size() != layout.outputs.size()) {
+    capabilities = {};
+  }
+  capabilities.policies.removeIf(
+      [&](auto it) { return !std::ranges::contains(layout.windows, it.key(), &WorkspacePlacement::window_id); });
+  capabilities.tile_targets.removeIf([&](auto it) { return !capabilities.policies.contains(it.key()); });
+  if (layout_ != layout || capabilities_ != capabilities) {
+    capabilities_ = std::move(capabilities);
     layout_ = std::move(layout);
     emit layoutEvents.changed();
   }
@@ -262,7 +297,7 @@ class LabwcProtocol final : public QWaylandClientExtensionTemplate<LabwcProtocol
 LabwcBackend::LabwcBackend(QObject* parent, int maximum_protocol_version, int membership_version)
     : CompositorBackend(parent),
       maximum_protocol_version_(std::clamp(maximum_protocol_version, 1, 3)),
-      membership_version_(std::clamp(membership_version, 1, 4)) {
+      membership_version_(std::clamp(membership_version, 1, 5)) {
   connect(&workspace_, &CompositorBackend::snapshotReady, this, [this](CompositorSnapshot snapshot) {
     workspace_snapshot_ = std::move(snapshot);
     schedulePublish();
@@ -316,6 +351,34 @@ quint32 LabwcBackend::requestWorkspaceMove(const QString& window, const QString&
         ++move_serial_;
       }
       observation->move_to_workspace(source.mid(prefix.size()), destination.mid(prefix.size()), move_serial_);
+      return move_serial_;
+    }
+  }
+  return 0;
+}
+
+quint32 LabwcBackend::requestPlacement(const QString& window, const QString& source, const QString& destination,
+                                       quint32 output, quint32 topology, QPoint position) {
+  const auto prefix = QStringLiteral("protocol:");
+  const auto known = [&](const QString& id) {
+    return id.startsWith(prefix) && id.size() > prefix.size() &&
+           std::ranges::contains(workspace_snapshot_.workspaces, id, &CompositorWorkspace::id);
+  };
+  if (!workspaceMovesAvailable() || !topology || topology != capabilities_.topology ||
+      capabilities_.policies.value(window) == PlacementPolicy::Fixed ||
+      !std::ranges::contains(capabilities_.outputs, output, &PlacementOutput::id) || !known(source) ||
+      !known(destination)) {
+    return 0;
+  }
+  for (auto* candidate : std::as_const(windows_)) {
+    auto* observation = candidate->observation_.get();
+    if (candidate->identifier_ == window && candidate->state_.ready && observation && observation->isInitialized() &&
+        observation->assignment.committed == source) {
+      if (++move_serial_ == 0) {
+        ++move_serial_;
+      }
+      observation->place(source.mid(prefix.size()), destination.mid(prefix.size()), output, topology, position.x(),
+                         position.y(), move_serial_);
       return move_serial_;
     }
   }

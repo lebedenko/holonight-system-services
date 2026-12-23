@@ -117,3 +117,14 @@ this client releases only sessions it acquired. Enabling discoverability writes 
 See [the Bluetooth contract](docs/sdd/bluetooth/README.md) for lifetime and agent rules,
 and the upstream [Adapter API](https://raw.githubusercontent.com/bluez/bluez/master/doc/org.bluez.Adapter.rst)
 and [Agent API](https://bluez.readthedocs.io/en/latest/agent-api/).
+
+## Optional workspace placement
+
+On HoloNight Desktop, query the backend for `WorkspaceWindowPlacer` while
+subscribed through `WorkspaceLayoutProvider`. Read both on the layout change
+signal. Membership v5 supplies output IDs, usable areas and window policies
+in the same batch. Older versions yield empty placement capabilities.
+A zero request cookie means no submission. Match nonzero cookies to
+`placementEvents.finished` and use committed membership for selection.
+Disconnect or observation closure invalidates outstanding requests.
+The ordinary inventory and integration ABI remain unchanged.
