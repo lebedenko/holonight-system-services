@@ -11,7 +11,7 @@ class Arrangement final : public OutputArrangement {
   class Protocol final : public QWaylandClientExtensionTemplate<Protocol>,
                          public QtWayland::holonight_output_layout_v1 {
    public:
-    explicit Protocol(Arrangement& owner) : QWaylandClientExtensionTemplate(2), owner_(owner) {
+    explicit Protocol(Arrangement& owner) : QWaylandClientExtensionTemplate(3), owner_(owner) {
       connect(this, &QWaylandClientExtension::activeChanged, this, [this] {
         if (!isActive()) {
           pending_.clear();
@@ -31,8 +31,25 @@ class Arrangement final : public OutputArrangement {
                                            int32_t width, int32_t height) override {
       pending_.append({connector, description, {x, y, width, height}});
     }
+    void holonight_output_layout_v1_mode(uint32_t id, int32_t width, int32_t height, int32_t refresh,
+                                         uint32_t preferred) override {
+      pending_.last().modes.append({id, {width, height}, refresh, preferred != 0});
+    }
+    void holonight_output_layout_v1_configuration(const QString& identity, uint32_t id, int32_t width, int32_t height,
+                                                  int32_t refresh, const QString& scale, uint32_t transform) override {
+      auto& output = pending_.last();
+      output.identity = identity;
+      output.currentMode = {id, {width, height}, refresh, false};
+      for (const auto& mode : std::as_const(output.modes))
+        if (mode.id == id) output.currentMode.preferred = mode.preferred;
+      output.scale = scale.toFloat();
+      output.transform = transform;
+    }
+    void holonight_output_layout_v1_ownership(uint32_t owned) override { owned_ = owned != 0; }
+    bool owned_ = false;
     void holonight_output_layout_v1_done(uint32_t generation, uint32_t busy) override {
-      owner_.current_ = {generation, busy != 0, std::exchange(pending_, {})};
+      owner_.current_ = {generation, busy != 0, std::exchange(pending_, {}), QWaylandClientExtension::version() >= 3,
+                         std::exchange(owned_, false)};
       emit owner_.changed();
     }
     void holonight_output_layout_v1_result(uint32_t status) override {
@@ -68,6 +85,20 @@ class Arrangement final : public OutputArrangement {
       data.append(reinterpret_cast<const char*>(pair), sizeof(pair));
     }
     protocol_.preview(generation, data);
+  }
+  void previewConfiguration(quint32 generation, const QList<OutputConfiguration>& outputs) override {
+    if (!current_.supportsConfiguration || generation != current_.generation ||
+        outputs.size() != current_.outputs.size()) {
+      emit result(Result::Rejected);
+      return;
+    }
+    QByteArray data;
+    for (const auto& output : outputs) {
+      const qint32 tuple[]{output.position.x(), output.position.y(), static_cast<qint32>(output.modeId),
+                           output.scale120};
+      data.append(reinterpret_cast<const char*>(tuple), sizeof(tuple));
+    }
+    protocol_.configure(generation, data);
   }
   void confirm(quint32 generation) override {
     if (available())

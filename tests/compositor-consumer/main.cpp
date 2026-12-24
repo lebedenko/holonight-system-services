@@ -7,6 +7,12 @@
 #include <holonight_system/compositor/WorkspaceWindowMover.h>
 #include <holonight_system/compositor/WorkspaceWindowPlacer.h>
 int main(int argc, char** argv) {
+  OutputSnapshot snapshot;
+  DesktopOutput output;
+  output.currentMode = {1, {1920, 1080}, 59940, true};
+  output.modes.append(output.currentMode);
+  snapshot.outputs.append(output);
+  if (snapshot.supportsConfiguration || snapshot.outputs.first().modes.first().refreshMilliHz != 59940) return 4;
   QCoreApplication app(argc, argv);
   if (OutputArrangement::create(&app)) return 3;
   const HoloNight::System::SwayInputObserver input;

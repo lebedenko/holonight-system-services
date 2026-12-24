@@ -1,12 +1,33 @@
 #include "CompositorFactory.h"
 #include "OutputArrangement.h"
 #include "WorkspaceLayoutProvider.h"
+#include "qwayland-holonight-output-layout-v1.h"
 
+#include <QDir>
+#include <QFile>
 #include <QGuiApplication>
 #include <QProcess>
 #include <QTest>
+#include <QWaylandClientExtensionTemplate>
 
 using Result = OutputArrangement::Result;
+
+class LegacyOutput : public QWaylandClientExtensionTemplate<LegacyOutput>,
+                     public QtWayland::holonight_output_layout_v1 {
+ public:
+  explicit LegacyOutput(int version) : QWaylandClientExtensionTemplate(version) { initialize(); }
+  ~LegacyOutput() override {
+    if (isInitialized()) destroy();
+  }
+  int outputs = 0;
+  bool ready = false;
+  bool pointer = false;
+  void holonight_output_layout_v1_output(const QString&, const QString&, int32_t, int32_t, int32_t, int32_t) override {
+    ++outputs;
+  }
+  void holonight_output_layout_v1_done(uint32_t, uint32_t) override { ready = true; }
+  void holonight_output_layout_v1_pointer_output(const QString& value) override { pointer = !value.isEmpty(); }
+};
 
 int main(int argc, char** argv) {
   QGuiApplication app(argc, argv);
@@ -45,7 +66,21 @@ int main(int argc, char** argv) {
     api->preview(initial.generation, draft);
     return !QTest::qWaitFor([&] { return rejected; }) || api->snapshot().busy;
   }
-  if (mode == "restored") return a.topLeft() != QPoint(-a.width(), 80) || b.topLeft() != QPoint();
+  if (!initial.supportsConfiguration || initial.outputs.first().identity.isEmpty()) return 17;
+  if (mode == "restored")
+    return a.topLeft() != QPoint(-a.width(), 80) || b.topLeft() != QPoint() || initial.outputs.first().scale != 1.25f;
+  if (mode == "locking") {
+    bool cancelled = false;
+    QObject::connect(api, &OutputArrangement::result, &app, [&](Result r) { cancelled = r == Result::Cancelled; });
+    api->previewConfiguration(initial.generation,
+                              {{{}, 0, 180}, {{int(initial.outputs[0].currentMode.pixels.width() / 1.5f), 0}, 0, 0}});
+    if (!QTest::qWaitFor([&] { return api->snapshot().ownsPreview; })) return 18;
+    QFile ready(QDir::homePath() + "/preview");
+    if (!ready.open(QIODevice::WriteOnly)) return 19;
+    ready.write("1");
+    ready.close();
+    return !QTest::qWaitFor([&] { return cancelled && api->snapshot().outputs == initial.outputs; });
+  }
   if (a.y() || b.y() || !(a.x() == b.width() && !b.x()) && !(b.x() == a.width() && !a.x())) return 4;
   QList<Result> results;
   QObject::connect(api, &OutputArrangement::result, &app, [&](Result r) { results.append(r); });
@@ -53,6 +88,14 @@ int main(int argc, char** argv) {
     return QTest::qWaitFor([&] { return !results.empty(); }, ms) && results.takeFirst() == r;
   };
   if (mode == "test") {
+    LegacyOutput one(1), two(2);
+    two.get_pointer_output();
+    if (!QTest::qWaitFor([&] { return one.ready && two.ready && two.pointer; }) || one.outputs != 2 || two.outputs != 2)
+      return 20;
+    for (const auto& config : QList<OutputConfiguration>{{{}, 1, 0}, {{}, 0, 119}, {{}, 0, 361}}) {
+      api->previewConfiguration(initial.generation, {config, {{a.width(), 0}, 0, 0}});
+      if (!expect(Result::Rejected)) return 21;
+    }
     api->preview(initial.generation + 1, draft);
     if (!expect(Result::Rejected)) return 5;
     for (auto point : {QPoint{}, QPoint{a.width(), a.height()}, QPoint{a.width() + 1, 0}}) {
@@ -60,36 +103,45 @@ int main(int argc, char** argv) {
       if (!expect(Result::Rejected)) return 6;
     }
   }
-  api->preview(initial.generation, draft);
+  const QSize scaled(int(a.width() / 1.25f), int(a.height() / 1.25f));
+  const QPoint left(-scaled.width(), 80);
+  api->previewConfiguration(initial.generation, {{left, 0, 150}, {{}, 0, 0}});
   if (!expect(Result::Previewing) || !QTest::qWaitFor([&] { return peer->snapshot().busy && api->snapshot().busy; }))
     return 7;
+  if (!api->snapshot().ownsPreview || peer->snapshot().ownsPreview || api->snapshot().outputs[0].scale != 1.25f ||
+      api->snapshot().generation == initial.generation)
+    return 22;
   if (!QTest::qWaitFor([&] {
         const auto outputs = overview->workspaceLayout().outputs;
-        return outputs.size() == 2 && outputs.contains(QRectF(draft[0], a.size())) &&
+        return outputs.size() == 2 && outputs.contains(QRectF(left, scaled)) &&
                outputs.contains(QRectF(draft[1], b.size()));
       }))
     return 14;
   const auto serial = api->snapshot().generation;
-  if (mode == "disconnect") return 0;
+  if (mode == "disconnect") {
+    delete api;
+    return !QTest::qWaitFor([&] { return !peer->snapshot().busy && peer->snapshot().outputs == initial.outputs; });
+  }
   if (mode == "hotplug") {
-    if (QProcess::execute("wlr-randr", {"--output", initial.outputs[0].connector, "--off"}) != 0) return 8;
-    return !expect(Result::Cancelled) || api->snapshot().outputs.size() != 1 ||
-           api->snapshot().outputs[0].geometry != b;
+    if (QProcess::execute("wtype", {"-s", "300", "-k", "F12"}) != 0) return 8;
+    return !expect(Result::Cancelled) || api->snapshot().outputs.size() != 1 || api->snapshot().outputs[0].scale != 1;
   }
   if (mode == "test") {
     bool rejected = false;
     QObject::connect(peer, &OutputArrangement::result, &app, [&](Result r) { rejected = r == Result::Rejected; });
+    if (QProcess::execute("wlr-randr", {"--output", initial.outputs[0].connector, "--off"}) == 0) return 23;
     peer->preview(serial, draft);
     if (!QTest::qWaitFor([&] { return rejected; })) return 9;
     api->confirm(initial.generation);
     if (!expect(Result::Rejected)) return 10;
     api->revert(serial);
     if (!expect(Result::Reverted) || api->snapshot().outputs != initial.outputs) return 11;
-    api->preview(api->snapshot().generation, draft);
+    api->previewConfiguration(api->snapshot().generation, {{left, 0, 150}, {{}, 0, 0}});
     if (!expect(Result::Previewing) || !expect(Result::Cancelled, 17000) || api->snapshot().outputs != initial.outputs)
       return 12;
     return 0;
   }
   api->confirm(serial);
+  if (mode == "save-failure") return !expect(Result::SaveFailed) || api->snapshot().outputs != initial.outputs;
   return !expect(Result::Confirmed) || api->snapshot().busy;
 }
