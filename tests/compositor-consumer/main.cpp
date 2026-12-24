@@ -1,6 +1,7 @@
 #include <QCoreApplication>
 
 #include <holonight_system/compositor/CompositorFactory.h>
+#include <holonight_system/compositor/KeyboardLayout.h>
 #include <holonight_system/compositor/OutputArrangement.h>
 #include <holonight_system/compositor/SwayInputObserver.h>
 #include <holonight_system/compositor/WorkspaceLayoutProvider.h>
@@ -15,6 +16,7 @@ int main(int argc, char** argv) {
   snapshot.outputs.append(output);
   if (snapshot.supportsConfiguration || snapshot.outputs.first().modes.first().refreshMilliHz != 59940) return 4;
   QCoreApplication app(argc, argv);
+  if (KeyboardLayout::create(&app) || KeyboardConfiguration{}.generation != 0) return 6;
   if (OutputArrangement::create(&app)) return 3;
   const HoloNight::System::SwayInputObserver input;
   if (!input.layoutName().isEmpty()) {

@@ -49,6 +49,8 @@ if(BUILD_COMPOSITOR)
 endif()
 
 if(BUILD_COMPOSITOR AND BUILD_COMPOSITOR_WAYLAND)
+  add_executable(keyboard_layout_smoke keyboard_layout_smoke.cpp)
+  target_link_libraries(keyboard_layout_smoke PRIVATE HoloNightSystem::Compositor Qt6::Gui Qt6::Test)
   add_executable(output_layout_smoke output_layout_smoke.cpp)
   target_include_directories(output_layout_smoke SYSTEM PRIVATE ${PROJECT_BINARY_DIR}/src/compositor)
   target_link_libraries(output_layout_smoke PRIVATE HoloNightSystem::Compositor Qt6::Gui Qt6::Test Qt6::WaylandClient)
