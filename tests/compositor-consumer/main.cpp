@@ -9,6 +9,7 @@
 int main(int argc, char** argv) {
   OutputSnapshot snapshot;
   DesktopOutput output;
+  if (!output.enabled || !OutputConfiguration{}.enabled || snapshot.supportsEnablement) return 5;
   output.currentMode = {1, {1920, 1080}, 59940, true};
   output.modes.append(output.currentMode);
   snapshot.outputs.append(output);

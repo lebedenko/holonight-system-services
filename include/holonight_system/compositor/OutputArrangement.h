@@ -17,6 +17,7 @@ struct OutputConfiguration {
   QPoint position;
   quint32 modeId = 0;
   int scale120 = 0;  // Zero preserves the exact compositor value.
+  bool enabled = true;
 };
 
 struct DesktopOutput {
@@ -28,6 +29,7 @@ struct DesktopOutput {
   DisplayMode currentMode{};
   float scale = 1;
   quint32 transform = 0;
+  bool enabled = true;
   bool operator==(const DesktopOutput&) const = default;
 };
 
@@ -37,6 +39,7 @@ struct OutputSnapshot {
   QList<DesktopOutput> outputs;
   bool supportsConfiguration = false;
   bool ownsPreview = false;
+  bool supportsEnablement = false;
 };
 
 // Optional independent capability. The caller owns the returned QObject.

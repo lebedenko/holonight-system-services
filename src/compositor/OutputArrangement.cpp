@@ -11,7 +11,7 @@ class Arrangement final : public OutputArrangement {
   class Protocol final : public QWaylandClientExtensionTemplate<Protocol>,
                          public QtWayland::holonight_output_layout_v1 {
    public:
-    explicit Protocol(Arrangement& owner) : QWaylandClientExtensionTemplate(3), owner_(owner) {
+    explicit Protocol(Arrangement& owner) : QWaylandClientExtensionTemplate(4), owner_(owner) {
       connect(this, &QWaylandClientExtension::activeChanged, this, [this] {
         if (!isActive()) {
           pending_.clear();
@@ -45,11 +45,16 @@ class Arrangement final : public OutputArrangement {
       output.scale = scale.toFloat();
       output.transform = transform;
     }
+    void holonight_output_layout_v1_enablement(uint32_t enabled) override { pending_.last().enabled = enabled != 0; }
     void holonight_output_layout_v1_ownership(uint32_t owned) override { owned_ = owned != 0; }
     bool owned_ = false;
     void holonight_output_layout_v1_done(uint32_t generation, uint32_t busy) override {
-      owner_.current_ = {generation, busy != 0, std::exchange(pending_, {}), QWaylandClientExtension::version() >= 3,
-                         std::exchange(owned_, false)};
+      owner_.current_ = {generation,
+                         busy != 0,
+                         std::exchange(pending_, {}),
+                         QWaylandClientExtension::version() >= 3,
+                         std::exchange(owned_, false),
+                         QWaylandClientExtension::version() >= 4};
       emit owner_.changed();
     }
     void holonight_output_layout_v1_result(uint32_t status) override {
@@ -94,11 +99,18 @@ class Arrangement final : public OutputArrangement {
     }
     QByteArray data;
     for (const auto& output : outputs) {
+      if (!current_.supportsEnablement && !output.enabled) {
+        emit result(Result::Rejected);
+        return;
+      }
       const qint32 tuple[]{output.position.x(), output.position.y(), static_cast<qint32>(output.modeId),
-                           output.scale120};
-      data.append(reinterpret_cast<const char*>(tuple), sizeof(tuple));
+                           output.scale120, output.enabled};
+      data.append(reinterpret_cast<const char*>(tuple), sizeof(qint32) * (current_.supportsEnablement ? 5 : 4));
     }
-    protocol_.configure(generation, data);
+    if (current_.supportsEnablement)
+      protocol_.configure_outputs(generation, data);
+    else
+      protocol_.configure(generation, data);
   }
   void confirm(quint32 generation) override {
     if (available())

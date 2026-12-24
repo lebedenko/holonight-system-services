@@ -22,6 +22,8 @@ class LegacyOutput : public QWaylandClientExtensionTemplate<LegacyOutput>,
   int outputs = 0;
   bool ready = false;
   bool pointer = false;
+  QList<Result> results;
+  void holonight_output_layout_v1_result(uint32_t status) override { results.append(static_cast<Result>(status)); }
   void holonight_output_layout_v1_output(const QString&, const QString&, int32_t, int32_t, int32_t, int32_t) override {
     ++outputs;
   }
@@ -66,14 +68,16 @@ int main(int argc, char** argv) {
     api->preview(initial.generation, draft);
     return !QTest::qWaitFor([&] { return rejected; }) || api->snapshot().busy;
   }
-  if (!initial.supportsConfiguration || initial.outputs.first().identity.isEmpty()) return 17;
+  if (!initial.supportsEnablement || !initial.supportsConfiguration || initial.outputs.first().identity.isEmpty())
+    return 17;
   if (mode == "restored")
     return a.topLeft() != QPoint(-a.width(), 80) || b.topLeft() != QPoint() || initial.outputs.first().scale != 1.25f;
   if (mode == "locking") {
     bool cancelled = false;
     QObject::connect(api, &OutputArrangement::result, &app, [&](Result r) { cancelled = r == Result::Cancelled; });
-    api->previewConfiguration(initial.generation,
-                              {{{}, 0, 180}, {{int(initial.outputs[0].currentMode.pixels.width() / 1.5f), 0}, 0, 0}});
+    api->previewConfiguration(
+        initial.generation,
+        {{{}, 0, 180}, {{int(initial.outputs[0].currentMode.pixels.width() / 1.5f), 0}, 0, 0, false}});
     if (!QTest::qWaitFor([&] { return api->snapshot().ownsPreview; })) return 18;
     QFile ready(QDir::homePath() + "/preview");
     if (!ready.open(QIODevice::WriteOnly)) return 19;
@@ -81,12 +85,77 @@ int main(int argc, char** argv) {
     ready.close();
     return !QTest::qWaitFor([&] { return cancelled && api->snapshot().outputs == initial.outputs; });
   }
-  if (a.y() || b.y() || !(a.x() == b.width() && !b.x()) && !(b.x() == a.width() && !a.x())) return 4;
   QList<Result> results;
   QObject::connect(api, &OutputArrangement::result, &app, [&](Result r) { results.append(r); });
   auto expect = [&](Result r, int ms = 3000) {
     return QTest::qWaitFor([&] { return !results.empty(); }, ms) && results.takeFirst() == r;
   };
+  if (mode == "external" || mode == "unplug" || mode == "reconnect" || mode == "interrupt") {
+    auto enabled = [](const OutputSnapshot& state, const QString& name) {
+      for (const auto& output : state.outputs)
+        if (output.connector == name) return output.enabled;
+      return false;
+    };
+    if (mode == "external" || mode == "interrupt") {
+      if (!initial.outputs[0].enabled || !initial.outputs[1].enabled) return 24;
+      api->previewConfiguration(initial.generation, {{{}, 0, 0, false}, {{}, 0, 0, false}});
+      if (!expect(Result::Rejected)) return 25;
+      QList<OutputConfiguration> config;
+      for (const auto& output : initial.outputs)
+        config.append({output.geometry.topLeft(), 0, 0, output.connector == "HEADLESS-1"});
+      api->previewConfiguration(initial.generation, config);
+      if (!expect(Result::Previewing)) return 26;
+      if (mode == "external") {
+        api->confirm(api->snapshot().generation);
+        if (!expect(Result::Confirmed)) return 27;
+      }
+    }
+    if (!enabled(api->snapshot(), "HEADLESS-1") || enabled(api->snapshot(), "HEADLESS-2")) return 28;
+    LegacyOutput one(1), two(2), three(3);
+    two.get_pointer_output();
+    if (!QTest::qWaitFor([&] {
+          return one.ready && two.pointer && three.ready && overview->workspaceLayout().outputs.size() == 1;
+        }) ||
+        one.outputs != 1 || two.outputs != 1 || three.outputs != 1)
+      return 29;
+    if (mode == "external") {
+      // Legacy clients submit active tuples only. A rollback must retain
+      // the disabled head and its configuration in the v4 snapshot.
+      const auto confirmed = api->snapshot();
+      const qint32 tuple[]{32, 64, 0, 0};
+      three.configure(confirmed.generation, QByteArray(reinterpret_cast<const char*>(tuple), sizeof(tuple)));
+      if (!QTest::qWaitFor([&] { return !three.results.empty() && api->snapshot().busy; }) ||
+          three.results.takeFirst() != Result::Previewing || enabled(api->snapshot(), "HEADLESS-2"))
+        return 34;
+      three.revert(api->snapshot().generation);
+      return !QTest::qWaitFor([&] { return !three.results.empty() && !api->snapshot().busy; }) ||
+             three.results.takeFirst() != Result::Reverted || api->snapshot().outputs != confirmed.outputs;
+    }
+    if (mode == "reconnect") {
+      api->previewConfiguration(initial.generation, {{{}, 0, 0}, {{a.width(), 0}, 0, 0}});
+      if (!expect(Result::Previewing) || !api->snapshot().outputs[0].enabled || !api->snapshot().outputs[1].enabled)
+        return 30;
+      api->revert(api->snapshot().generation);
+      return !expect(Result::Reverted) || api->snapshot().outputs != initial.outputs;
+    }
+    if (QProcess::execute("wtype", {"-s", "300", "-k", "F12"}) != 0) return 31;
+    if (mode == "interrupt" && !expect(Result::Cancelled)) return 32;
+    if (!QTest::qWaitFor([&] { return api->snapshot().outputs.size() == 1 && enabled(api->snapshot(), "HEADLESS-2"); }))
+      return 33;
+    if (mode == "interrupt") return 0;
+    // Save a distinct single-monitor scale, then verify the same profile
+    // after reconnecting and disconnecting the confirmed external pair.
+    if (app.arguments().value(2) == "save-single") {
+      api->previewConfiguration(api->snapshot().generation, {{{}, 0, 150}});
+      if (!expect(Result::Previewing)) return 35;
+      api->confirm(api->snapshot().generation);
+      return !expect(Result::Confirmed) || api->snapshot().outputs.first().scale != 1.25f;
+    }
+    if (app.arguments().value(2) == "check-single")
+      return !QTest::qWaitFor([&] { return api->snapshot().outputs.first().scale == 1.25f; });
+    return 0;
+  }
+  if (a.y() || b.y() || (!(a.x() == b.width() && !b.x()) && !(b.x() == a.width() && !a.x()))) return 4;
   if (mode == "test") {
     LegacyOutput one(1), two(2);
     two.get_pointer_output();
@@ -105,7 +174,8 @@ int main(int argc, char** argv) {
   }
   const QSize scaled(int(a.width() / 1.25f), int(a.height() / 1.25f));
   const QPoint left(-scaled.width(), 80);
-  api->previewConfiguration(initial.generation, {{left, 0, 150}, {{}, 0, 0}});
+  const bool disable = mode == "disconnect" || mode == "save-failure";
+  api->previewConfiguration(initial.generation, {{left, 0, 150}, {{}, 0, 0, !disable}});
   if (!expect(Result::Previewing) || !QTest::qWaitFor([&] { return peer->snapshot().busy && api->snapshot().busy; }))
     return 7;
   if (!api->snapshot().ownsPreview || peer->snapshot().ownsPreview || api->snapshot().outputs[0].scale != 1.25f ||
@@ -113,8 +183,8 @@ int main(int argc, char** argv) {
     return 22;
   if (!QTest::qWaitFor([&] {
         const auto outputs = overview->workspaceLayout().outputs;
-        return outputs.size() == 2 && outputs.contains(QRectF(left, scaled)) &&
-               outputs.contains(QRectF(draft[1], b.size()));
+        return outputs.size() == (disable ? 1 : 2) && outputs.contains(QRectF(left, scaled)) &&
+               (disable || outputs.contains(QRectF(draft[1], b.size())));
       }))
     return 14;
   const auto serial = api->snapshot().generation;
@@ -136,7 +206,7 @@ int main(int argc, char** argv) {
     if (!expect(Result::Rejected)) return 10;
     api->revert(serial);
     if (!expect(Result::Reverted) || api->snapshot().outputs != initial.outputs) return 11;
-    api->previewConfiguration(api->snapshot().generation, {{left, 0, 150}, {{}, 0, 0}});
+    api->previewConfiguration(api->snapshot().generation, {{left, 0, 150}, {{}, 0, 0, false}});
     if (!expect(Result::Previewing) || !expect(Result::Cancelled, 17000) || api->snapshot().outputs != initial.outputs)
       return 12;
     return 0;
