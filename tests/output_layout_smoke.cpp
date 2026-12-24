@@ -90,6 +90,39 @@ int main(int argc, char** argv) {
   auto expect = [&](Result r, int ms = 3000) {
     return QTest::qWaitFor([&] { return !results.empty(); }, ms) && results.takeFirst() == r;
   };
+  if (mode == "wake" || mode == "wake-keep" || mode == "wake-unplug") {
+    // A sleeping DP monitor may briefly disappear and return with a new
+    // output object. Preview a non-default scale to detect lost state.
+    if (initial.outputs[1].connector != "HEADLESS-1" || initial.outputs[1].enabled) return 36;
+    api->previewConfiguration(initial.generation, {{{}, 0, 0}, {{a.width(), 0}, 0, 180}});
+    if (!expect(Result::Previewing)) return 37;
+    const auto preview = api->snapshot();
+    if (QProcess::execute("wtype", {"-s", "300", "-k", "F12"}) != 0 ||
+        !QTest::qWaitFor([&] { return api->snapshot().outputs.size() == 1; }))
+      return 38;
+    auto absent = api->snapshot();
+    if (!absent.ownsPreview || !absent.outputs.first().enabled) return 39;
+    api->confirm(absent.generation);
+    if (!expect(Result::Rejected)) return 40;
+    if (mode == "wake-unplug")
+      return !expect(Result::Cancelled, 5000) || api->snapshot().busy || !api->snapshot().outputs.first().enabled;
+    auto matches = [&](const OutputSnapshot& expected) {
+      auto actual = api->snapshot().outputs;
+      if (actual.size() != 2) return false;
+      // The virtual backend numbers descriptions anew on each connection.
+      actual[1].description = expected.outputs[1].description;
+      return actual == expected.outputs;
+    };
+    if (QProcess::execute("wtype", {"-s", "1500", "-k", "F11"}) != 0 ||
+        !QTest::qWaitFor([&] { return matches(preview) && api->snapshot().ownsPreview; }))
+      return 41;
+    if (mode == "wake-keep") {
+      api->confirm(api->snapshot().generation);
+      return !expect(Result::Confirmed) || api->snapshot().busy || !matches(preview);
+    }
+    api->revert(api->snapshot().generation);
+    return !expect(Result::Reverted) || !matches(initial);
+  }
   if (mode == "external" || mode == "unplug" || mode == "reconnect" || mode == "interrupt") {
     auto enabled = [](const OutputSnapshot& state, const QString& name) {
       for (const auto& output : state.outputs)
