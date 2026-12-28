@@ -36,7 +36,7 @@ endif()
 
 if(BUILD_COMPOSITOR)
   target_compile_definitions(holonight_system_compositor PRIVATE HOLONIGHT_TESTS)
-  add_executable(holonight_system_compositor_tests main.cpp test_hyprland_ipc.cpp
+  add_executable(holonight_system_compositor_tests main.cpp test_keyboard_shortcuts.cpp test_hyprland_ipc.cpp
     test_hyprland_ipc_client.cpp test_hyprland_backend.cpp test_sway_ipc.cpp
     test_sway_backend.cpp test_sway_input_observer.cpp test_window_activation.cpp test_compositor_inventory.cpp)
   if(BUILD_COMPOSITOR_WAYLAND)

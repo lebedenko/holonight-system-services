@@ -1,7 +1,7 @@
 find_package(Qt6 6.11 REQUIRED COMPONENTS Network)
 file(GLOB public_headers CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/include/holonight_system/compositor/*.h")
 add_library(holonight_system_compositor STATIC ${public_headers}
-  CompositorFactory.cpp KeyboardLayout.cpp OutputArrangement.cpp WindowActivation.cpp HyprlandBackend.cpp HyprlandBackend.h
+  CompositorFactory.cpp KeyboardLayout.cpp KeyboardShortcuts.cpp OutputArrangement.cpp WindowActivation.cpp HyprlandBackend.cpp HyprlandBackend.h
   HyprlandIpc.cpp HyprlandIpc.h HyprlandIpcClient.cpp HyprlandIpcClient.h
   SwayBackend.cpp SwayBackend.h SwayIpc.cpp SwayIpc.h SwayInputObserver.cpp)
 add_library(HoloNightSystem::Compositor ALIAS holonight_system_compositor)
@@ -12,7 +12,9 @@ target_include_directories(holonight_system_compositor PUBLIC
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include/holonight_system/compositor>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/holonight_system/compositor>)
-target_link_libraries(holonight_system_compositor PUBLIC Qt6::Core PRIVATE Qt6::Network)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(XKBCOMMON REQUIRED IMPORTED_TARGET xkbcommon)
+target_link_libraries(holonight_system_compositor PUBLIC Qt6::Core PRIVATE Qt6::Network PkgConfig::XKBCOMMON)
 if(BUILD_COMPOSITOR_WAYLAND)
   find_package(Qt6 6.11 REQUIRED COMPONENTS Gui WaylandClient)
   find_package(PkgConfig REQUIRED)
