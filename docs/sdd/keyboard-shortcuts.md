@@ -24,7 +24,12 @@ The command and its arguments stay in the Config document.
 ## Conflict and apply policy
 
 The bundled Hyprland and Sway wrappers identify their packaged entrypoint with
-`:bundled:`. Only those files and the labwc baseline have known action IDs.
+`:bundled:`. Both packaged files and the labwc baseline have known action IDs.
+Desktop, labwc and bundled Hyprland map Super+Return to `app.terminal`.
+Sway supports the action without a default. Personal Hyprland recognizes
+only an ordinary Super+Return marked `HoloNight default: app.terminal`
+as the terminal default. A managed replacement carries the `[terminal]`
+suffix so IPC inspection can recover that association.
 For personal configurations inspection reads literal Lua calls or Hyprland
 bindings JSON, and simple Sway declarations, variables and unbinds. It never
 runs source during inspection. Computed Lua, external includes, modes and

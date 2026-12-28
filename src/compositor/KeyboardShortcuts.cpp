@@ -14,6 +14,7 @@
 #include <QSet>
 #include <QStandardPaths>
 
+#include <algorithm>
 #include <unistd.h>
 #include <xkbcommon/xkbcommon.h>
 
@@ -23,6 +24,7 @@ using Bindings = QMap<QString, QString>;
 bool labwc(const QString& session) { return session == "labwc" || session == "desktop"; }
 
 QString command(const QString& id) {
+  if (id == "app.terminal") return "holonight-shortcut terminal";
   if (id == "app.files") return "hn-files";
   if (id == "app.settings") return "holonight-settings";
   static const QRegularExpression userAction(R"(\A(?:app|custom)\.[a-zA-Z0-9_.-]+\z)");
@@ -136,7 +138,7 @@ QStringList actions() {
                        "window.maximize",       "window.fullscreen", "window.next",
                        "window.previous",       "window.focus.left", "window.focus.right",
                        "window.focus.up",       "window.focus.down", "window.show-desktop",
-                       "workspace.previous",    "workspace.next"};
+                       "workspace.previous",    "workspace.next",    "app.terminal"};
     for (int i = 1; i <= 10; ++i)
       result << "workspace.activate." + QString::number(i) << "workspace.move-window." + QString::number(i);
     return result;
@@ -172,7 +174,7 @@ Bindings defaults(QString session) {
   if (labwc(session))
     return {{"Alt+Tab", "window.next"},
             {"Alt+Shift+Tab", "window.previous"},
-            {"Super+Return", "lab-sensible-terminal"},
+            {"Super+Return", "app.terminal"},
             {"Alt+F4", "window.close"},
             {"Super+a", "window.maximize"},
             {"Super+d", "window.show-desktop"},
@@ -190,6 +192,7 @@ Bindings defaults(QString session) {
   Bindings result{{session == "sway" ? "Super+Shift+q" : "Super+c", "window.close"},
                   {"Super+Shift+Tab", "shell.workspace-overview"},
                   {"Super+e", "app.files"}};
+  if (session == "hyprland") result["Super+Return"] = "app.terminal";
   for (QString dir : {"Left", "Right", "Up", "Down"}) result["Super+" + dir] = "window.focus." + dir.toLower();
   for (int i = 1; i <= 10; ++i) {
     result["Super+" + QString::number(i % 10)] = "workspace.activate." + QString::number(i);
@@ -218,6 +221,7 @@ struct Inventory {
   Bindings bound;
   QSet<QString> physical;
   QSet<QString> ambiguous;
+  bool terminalDefault = false;
   bool complete = true;
   void add(const QString& combo, const QString& action, bool code) {
     if (combo.isEmpty()) {
@@ -231,7 +235,7 @@ struct Inventory {
 };
 
 Inventory inventory(const QString& session, const QString& source) {
-  if (labwc(session) || source == ":bundled:") return {defaults(session), {}, {}, true};
+  if (labwc(session) || source == ":bundled:") return {defaults(session), {}, {}};
   Inventory found;
   if (session == "hyprland" && source.trimmed().startsWith('[')) {
     const auto doc = QJsonDocument::fromJson(source.toUtf8());
@@ -241,7 +245,9 @@ Inventory inventory(const QString& session, const QString& source) {
       if (!obj["enabled"].toBool(true)) continue;
       const auto description = obj.value("description").toString();
       const bool managed = description.startsWith("HoloNight managed: ");
-      if (managed && !description.endsWith(" [symbol]") && !description.endsWith(" [code]")) continue;
+      const bool replacedTerminal = managed && description.endsWith(" [terminal]");
+      if (managed && !replacedTerminal && !description.endsWith(" [symbol]") && !description.endsWith(" [code]"))
+        continue;
       const int mask = obj.value("modmask").toInt(-1);
       if (mask & ~77) {
         found.complete = false;
@@ -255,12 +261,19 @@ Inventory inventory(const QString& session, const QString& source) {
       const int code = obj.value("keycode").toInt();
       auto action = obj.value("description").toString();
       if (action.isEmpty()) action = obj.value("dispatcher").toString("native");
+      // A description that merely resembles the action ID is still a personal binding.
+      if (action == "app.terminal") action = "native";
       const auto combo = canonical(mods + (code ? QString::number(code) : obj.value("key").toString()), code);
       // The replaced native bind is hidden from IPC until the next reload.
       // Preserve its kind so later saves can issue the same matching unbind.
-      if (managed) {
+      if (managed && !replacedTerminal) {
         found.add(combo, "native", description.endsWith(" [code]"));
         continue;
+      }
+      if (combo == "Super+Return" &&
+          (replacedTerminal || (!code && description == "HoloNight default: app.terminal"))) {
+        found.terminalDefault = true;
+        action = "app.terminal";
       }
       found.add(combo, action, code);
       bool unsafe = !obj["submap"].toString().isEmpty() || !obj["devices"].toArray().isEmpty() ||
@@ -347,7 +360,6 @@ Projection render(QString session, QList<Binding> bindings, QString source, QStr
   QSet<QString> changed;
   for (const auto& binding : bindings)
     if (available(session, binding.id)) changed.insert(binding.id);
-  // Only bundled entries and labwc defaults carry semantic action identities.
   if (bundled) {
     for (auto it = native.bound.begin(); it != native.bound.end(); ++it)
       if (changed.contains(it.value())) projection.effective.insert(it.key(), {});
@@ -356,20 +368,25 @@ Projection render(QString session, QList<Binding> bindings, QString source, QStr
     if (binding.combo.isEmpty()) continue;
     const QString combo = canonical(binding.combo);
     const auto previous = native.bound.value(combo);
+    const bool recognized = bundled || (native.terminalDefault && combo == "Super+Return");
     if (combo.isEmpty() || !available(session, binding.id))
       projection.conflicts[binding.combo] = "unsupported";
     else if (combo == reserved)
       projection.conflicts[combo] = "keyboard.layout";
     else if (native.ambiguous.contains(combo))
       projection.conflicts[combo] = "ambiguous";
-    else if (!previous.isEmpty() && (!bundled || previous != binding.id) && !binding.approved)
+    else if (!previous.isEmpty() && (!recognized || previous != binding.id) && !binding.approved)
       projection.conflicts[combo] = previous;
     else if (!projection.effective.value(combo).isEmpty())
       projection.conflicts[combo] = "duplicate";
     else
       projection.effective[combo] = binding.id;
   }
-  if (labwc(session)) return projection;
+  if (labwc(session)) {
+    // Shadow the terminal inherited through <default/> unless already overridden or cleared.
+    if (!projection.effective.contains("Super+Return")) projection.effective["Super+Return"] = "app.terminal";
+    return projection;
+  }
   const bool sway = session == "sway";
   for (auto it = projection.effective.begin(); it != projection.effective.end(); ++it) {
     const auto combo = it.key();
@@ -394,6 +411,8 @@ Projection render(QString session, QList<Binding> bindings, QString source, QStr
 
 QString renderPersonalHyprland(const QList<Binding>& bindings) {
   QString fragment = "return {\n";
+  if (std::ranges::none_of(bindings, [](const Binding& b) { return b.id == "app.terminal"; }))
+    fragment += "  terminalDefault = " + dispatcher("app.terminal", false) + ",\n";
   QSet<QString> seen;
   const auto reserved = layoutShortcut("hyprland");
   for (const auto& binding : bindings) {

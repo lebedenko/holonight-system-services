@@ -12,7 +12,7 @@ namespace {
 using namespace KeyboardShortcuts;
 
 TEST(KeyboardShortcuts, CatalogAndBackends) {
-  EXPECT_EQ(actions().size(), 40);
+  EXPECT_EQ(actions().size(), 41);
   for (const auto& session : {"desktop", "labwc", "sway", "hyprland"}) {
     EXPECT_TRUE(available(session, "workspace.move-window.10"));
     EXPECT_TRUE(available(session, "shell.sidebar"));
@@ -29,7 +29,7 @@ TEST(KeyboardShortcuts, CatalogAndBackends) {
 TEST(KeyboardShortcuts, DefaultsAlternativesAndExplicitDisable) {
   for (auto session : {"desktop", "labwc"}) {
     const auto p = render(session, {{"window.close", "Super+z"}, {"window.close", "Ctrl+z"}, {"window.next", {}}}, "");
-    EXPECT_EQ(p.effective.size(), 4);
+    EXPECT_EQ(p.effective.size(), 5);
     EXPECT_EQ(p.effective.value("Super+z"), "window.close");
     EXPECT_TRUE(p.effective.value("Alt+F4").isEmpty());
     EXPECT_TRUE(p.effective.value("Alt+Tab").isEmpty());
@@ -38,6 +38,32 @@ TEST(KeyboardShortcuts, DefaultsAlternativesAndExplicitDisable) {
   }
   EXPECT_EQ(render("sway", {{"window.close", {}}}, ":bundled:").fragment, "unbindsym Mod4+Shift+q\n");
   EXPECT_TRUE(render("sway", {}, ":bundled:").fragment.isEmpty());
+}
+
+TEST(KeyboardShortcuts, TerminalDefaultsAndOverrides) {
+  for (auto session : {"desktop", "labwc", "hyprland"}) {
+    EXPECT_EQ(defaults(session).value("Super+Return"), "app.terminal");
+    EXPECT_EQ(render(session, {{"app.files", "Super+Return"}}, ":bundled:").conflicts.value("Super+Return"),
+              "app.terminal");
+    auto moved = render(session, {{"app.terminal", "Super+t"}, {"app.terminal", "Ctrl+t"}}, ":bundled:");
+    EXPECT_EQ(moved.effective.value("Super+t"), "app.terminal");
+    EXPECT_EQ(moved.effective.value("Ctrl+t"), "app.terminal");
+    EXPECT_TRUE(moved.effective.contains("Super+Return"));
+    EXPECT_TRUE(moved.effective["Super+Return"].isEmpty());
+  }
+  EXPECT_FALSE(defaults("sway").contains("Super+Return"));
+  EXPECT_TRUE(
+      render("sway", {{"app.terminal", "Super+t"}}, ":bundled:").fragment.contains("exec holonight-shortcut terminal"));
+  EXPECT_TRUE(renderPersonalHyprland({}).contains("terminalDefault"));
+  EXPECT_FALSE(renderPersonalHyprland({{"app.terminal", {}}}).contains("terminalDefault"));
+  const QString marked = R"([{"key":"Return","modmask":64,"description":"HoloNight default: app.terminal"}])";
+  const QString replaced =
+      R"([{"keycode":36,"modmask":64,"description":"HoloNight managed: app.terminal [terminal]"}])";
+  EXPECT_EQ(inspect("hyprland", replaced, nullptr).value("Super+Return"), "app.terminal");
+  const QString personal = R"([{"key":"Return","modmask":64,"description":"app.terminal"}])";
+  EXPECT_TRUE(render("hyprland", {{"app.terminal", "Super+Return"}}, personal).conflicts.contains("Super+Return"));
+  EXPECT_EQ(inspect("hyprland", marked, nullptr).value("Super+Return"), "app.terminal");
+  EXPECT_TRUE(render("hyprland", {{"app.terminal", "Super+Return"}}, marked).conflicts.isEmpty());
 }
 
 TEST(KeyboardShortcuts, PersonalSwayBindingsAndPartialInspection) {
@@ -115,7 +141,7 @@ TEST(KeyboardShortcuts, ProtectsLayoutAndRefusesSyntaxInjection) {
                           ":bundled:", "Super+space");
     EXPECT_EQ(p.conflicts.size(), 3);
     EXPECT_TRUE(p.fragment.isEmpty());
-    EXPECT_TRUE(p.effective.isEmpty());
+    EXPECT_EQ(p.effective, render(session, {}, ":bundled:").effective);
   }
 }
 
