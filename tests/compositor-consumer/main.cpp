@@ -11,23 +11,36 @@
 int main(int argc, char** argv) {
   OutputSnapshot snapshot;
   DesktopOutput output;
-  if (!output.enabled || !OutputConfiguration{}.enabled || snapshot.supportsEnablement) return 5;
-  output.currentMode = {1, {1920, 1080}, 59940, true};
+  if (!output.enabled || !OutputConfiguration{}.enabled || snapshot.supportsEnablement) {
+    return 5;
+  }
+  output.currentMode = {.id = 1, .pixels = {1920, 1080}, .refreshMilliHz = 59940, .preferred = true};
   output.modes.append(output.currentMode);
   snapshot.outputs.append(output);
-  if (snapshot.supportsConfiguration || snapshot.outputs.first().modes.first().refreshMilliHz != 59940) return 4;
+  if (snapshot.supportsConfiguration || snapshot.outputs.first().modes.first().refreshMilliHz != 59940) {
+    return 4;
+  }
   QCoreApplication app(argc, argv);
-  if (!KeyboardShortcuts::available("labwc", "window.close")) return 7;
-  if (KeyboardShortcuts::renderPersonalHyprland({{"window.close", "Super+q"}}).isEmpty()) return 8;
-  if (KeyboardLayout::create(&app) || KeyboardConfiguration{}.generation != 0) return 6;
-  if (OutputArrangement::create(&app)) return 3;
+  if (!KeyboardShortcuts::available("labwc", "window.close")) {
+    return 7;
+  }
+  if (KeyboardShortcuts::renderPersonalHyprland({{.id = "window.close", .combo = "Super+q"}}).isEmpty()) {
+    return 8;
+  }
+  if (KeyboardLayout::create(&app) != nullptr || KeyboardConfiguration{}.generation != 0) {
+    return 6;
+  }
+  if (OutputArrangement::create(&app) != nullptr) {
+    return 3;
+  }
   const HoloNight::System::SwayInputObserver input;
   if (!input.layoutName().isEmpty()) {
     return 1;
   }
   auto backend = createCompositorBackend(QStringLiteral("unsupported"));
-  if (qobject_cast<WorkspaceWindowPlacer*>(backend.get()) || qobject_cast<WorkspaceLayoutProvider*>(backend.get()) ||
-      qobject_cast<WorkspaceWindowMover*>(backend.get())) {
+  if (qobject_cast<WorkspaceWindowPlacer*>(backend.get()) != nullptr ||
+      qobject_cast<WorkspaceLayoutProvider*>(backend.get()) != nullptr ||
+      qobject_cast<WorkspaceWindowMover*>(backend.get()) != nullptr) {
     return 2;
   }
   bool reported_unavailable = false;
