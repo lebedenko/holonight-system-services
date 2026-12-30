@@ -106,6 +106,11 @@ is independent and stays unavailable on labwc.
 
 Backend events and reconnects refresh snapshots, with concurrent refreshes coalesced. Disconnections publish unavailable snapshots.
 
+Sway allows three seconds each for connection, subscription and every request or activation response.
+Transport failure clears pending work and publishes an unavailable snapshot. Window activation requires
+a fresh snapshot after reconnect. Hyprland delivers one completion per accepted command after submission
+returns, including connection errors. Rejected submissions produce no completion.
+
 For compositor-only builds use `-DBUILD_AUDIO=OFF -DBUILD_STORAGE=OFF`. `-DBUILD_COMPOSITOR_WAYLAND=OFF` excludes generated Wayland protocol implementations while keeping the API and socket backends; unavailable explicit protocol backends report disconnected snapshots. Wayland implementations link directly to Qt Gui/WaylandClient and wayland-client, without a dependency on holonight-qt.
 
 ## Bluetooth

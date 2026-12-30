@@ -15,6 +15,7 @@ class SwayBackend final : public CompositorBackend, public NumberedWorkspaceProv
 
  public:
   explicit SwayBackend(QString socket_path = {}, QObject* parent = nullptr);
+  ~SwayBackend() override;
   void start() override;
   [[nodiscard]] NumberedWorkspaceState numberedWorkspaces() const override { return numbered_; }
   void activateNumberedSlot(int slot) override;
@@ -32,6 +33,7 @@ class SwayBackend final : public CompositorBackend, public NumberedWorkspaceProv
   static constexpr quint32 kEventBit = 1U << 31U;
 
   void connectSockets();
+  void subscribeWhenConnected();
   [[nodiscard]] bool sendRequest(quint32 type, const QByteArray& payload = {});
   void handleRequestData();
   void handleSubscriptionData();
@@ -59,6 +61,9 @@ class SwayBackend final : public CompositorBackend, public NumberedWorkspaceProv
   QLocalSocket subscription_socket_;
   SwayIpcDecoder request_decoder_;
   SwayIpcDecoder subscription_decoder_;
+  QTimer connection_deadline_;
+  QTimer subscription_deadline_;
+  QTimer response_deadline_;
   QTimer refresh_timer_;
   QTimer reconnect_timer_;
   RequestPhase phase_{RequestPhase::Idle};
@@ -75,6 +80,8 @@ class SwayBackend final : public CompositorBackend, public NumberedWorkspaceProv
   };
   std::optional<PendingWindow> pending_window_container_id_;
   bool refresh_dirty_{false};
+  bool session_active_{false};
+  bool snapshot_ready_{false};
   bool subscription_ready_{false};
   int reconnect_delay_ms_{1000};
 };

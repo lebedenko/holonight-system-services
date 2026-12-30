@@ -78,8 +78,8 @@ class HyprlandIpcClient : public HyprlandIpcTransport {
   static constexpr int kDefaultCommandTimeoutMs = 2000;
   static constexpr int kInitialReconnectDelayMs = 1000;
   static constexpr int kMaxReconnectDelayMs = 30000;
-  static constexpr qsizetype kEventReadChunkSize = 4096;
 
+  void retireEventSocket();
   void onEventSocketReadable();
   void onEventSocketConnected();
   void onEventSocketDisconnected();
@@ -103,6 +103,7 @@ class HyprlandIpcClient : public HyprlandIpcTransport {
   QTimer* connect_timeout_{nullptr};
   QTimer* reconnect_timer_{nullptr};
   QTimer* command_timeout_{nullptr};
+  bool submitting_command_{false};
   int command_timeout_ms_{kDefaultCommandTimeoutMs};
   QByteArray event_buffer_;
   QByteArray active_command_;

@@ -29,9 +29,9 @@ bool waitUntil(const std::function<bool()>& predicate) {
 // GTest fixtures expose state to generated subclasses; retain the project's private-member suffix
 // convention while allowing TEST_F bodies to address the fixture directly.
 // NOLINTBEGIN(readability-identifier-naming, cppcoreguidelines-non-private-member-variables-in-classes)
-class SwayBackendTest : public testing::Test {
+class SwayFixture : public testing::Test {
  protected:
-  void SetUp() override {
+  void startBackend() {
     socket_path_ = QStringLiteral("holonight-sway-%1").arg(QUuid::createUuid().toString(QUuid::Id128));
     ASSERT_TRUE(server_.listen(socket_path_)) << server_.errorString().toStdString();
     backend_ = std::make_unique<SwayBackend>(socket_path_);
@@ -39,7 +39,7 @@ class SwayBackendTest : public testing::Test {
     acceptConnections();
   }
 
-  void acceptConnections() {
+  void acceptConnections(bool acknowledge = true) {
     first_decoder_ = {};
     second_decoder_ = {};
     queued_request_frames_.clear();
@@ -59,17 +59,19 @@ class SwayBackendTest : public testing::Test {
       request_ = first_;
       queued_request_frames_ = first_frames;
     }
-    writeFrame(subscription_, 2, R"({"success":true})");
+    if (acknowledge) {
+      writeFrame(subscription_, 2, R"({"success":true})");
+      ASSERT_TRUE(waitUntil([this] { return request_->bytesAvailable() > 0; }));
+    }
   }
 
   void TearDown() override {
-    request_->disconnectFromServer();
-    subscription_->disconnectFromServer();
-    waitUntil([this] {
-      return request_->state() == QLocalSocket::UnconnectedState &&
-             subscription_->state() == QLocalSocket::UnconnectedState;
-    });
     backend_.reset();
+    for (auto* peer : {first_, second_}) {
+      if (peer != nullptr) {
+        peer->abort();
+      }
+    }
   }
 
   QList<SwayIpcFrame> readFrames(QLocalSocket* socket) {
@@ -115,6 +117,11 @@ class SwayBackendTest : public testing::Test {
   SwayIpcDecoder second_decoder_;
   QList<SwayIpcFrame> queued_request_frames_;
 };
+
+class SwayBackendTest : public SwayFixture {
+ protected:
+  void SetUp() override { startBackend(); }
+};
 // NOLINTEND(readability-identifier-naming, cppcoreguidelines-non-private-member-variables-in-classes)
 }  // namespace
 
@@ -122,6 +129,10 @@ TEST(SwayBackendDisconnected, ValidatesBeforeReportingDisconnected) {
   SwayBackend backend(QStringLiteral("/nonexistent/sway.sock"));
   EXPECT_EQ(backend.requestWindowActivation({.process_lineage = {0}}), WindowActivationResult::InvalidRequest);
   EXPECT_EQ(backend.requestWindowActivation({.process_lineage = {42}}), WindowActivationResult::Disconnected);
+  QSignalSpy snapshots(&backend, &CompositorBackend::snapshotReady);
+  backend.start();
+  QTRY_COMPARE_WITH_TIMEOUT(snapshots.count(), 1, 500);
+  EXPECT_FALSE(qvariant_cast<CompositorSnapshot>(snapshots.first().first()).connected);
 }
 
 TEST_F(SwayBackendTest, PublishesCapabilityAndActivatesResolvedContainer) {
@@ -247,6 +258,8 @@ TEST_F(SwayBackendTest, ReconnectsSelectedIntegrationAndClearsPublishedState) {
   EXPECT_EQ(qvariant_cast<CompositorSnapshot>(snapshots.last().first()).windows.size(), 0);
   QTest::qWait(1100);
   acceptConnections();
+  EXPECT_EQ(backend_->requestWindowActivation({.process_lineage = {42}}), WindowActivationResult::Disconnected);
+  EXPECT_EQ(backend_->requestWindowCommand("101", WindowCommand::Activate), WindowCommandResult::InvalidWindow);
   finishRefresh(title_tree);
   EXPECT_TRUE(qvariant_cast<CompositorSnapshot>(snapshots.last().first()).connected);
   EXPECT_TRUE(backend_->numberedWorkspaces().eligible);
@@ -299,4 +312,46 @@ TEST_F(SwayBackendTest, ExactCommandSelectsSameTitleByContainerAndDropsStaleQueu
   EXPECT_EQ(nextRequest().type, 4U);
   writeFrame(request_, 4, R"({"type":"root","nodes":[]})");
   EXPECT_EQ(nextRequest().payload, QByteArrayLiteral("workspace --no-auto-back-and-forth number 4"));
+}
+
+TEST_F(SwayBackendTest, SilentRequestTimesOutOnceAndReconnects) {
+  QSignalSpy snapshots(backend_.get(), &CompositorBackend::snapshotReady);
+  EXPECT_EQ(nextRequest().type, 1U);
+  QTRY_COMPARE_WITH_TIMEOUT(snapshots.count(), 1, 3800);
+  EXPECT_FALSE(qvariant_cast<CompositorSnapshot>(snapshots.first().first()).connected);
+  ASSERT_TRUE(QTest::qWaitFor([this] { return server_.hasPendingConnections(); }, 1500));
+  acceptConnections();
+  finishRefresh(R"({"type":"root","nodes":[],"floating_nodes":[]})");
+  ASSERT_EQ(snapshots.count(), 2);
+  EXPECT_TRUE(qvariant_cast<CompositorSnapshot>(snapshots.last().first()).connected);
+}
+
+TEST_F(SwayBackendTest, StalledSubscriptionTimesOutWithoutPublishingARefresh) {
+  QSignalSpy snapshots(backend_.get(), &CompositorBackend::snapshotReady);
+  subscription_->disconnectFromServer();
+  ASSERT_TRUE(waitUntil([&] { return snapshots.count() == 1; }));
+  ASSERT_TRUE(QTest::qWaitFor([this] { return server_.hasPendingConnections(); }, 1500));
+  acceptConnections(false);
+  QTRY_COMPARE_WITH_TIMEOUT(snapshots.count(), 2, 3800);
+  EXPECT_TRUE(qvariant_cast<CompositorSnapshot>(snapshots.last().first()).diagnostic.contains("subscription"));
+  EXPECT_EQ(request_->bytesAvailable(), 0);
+}
+
+TEST_F(SwayBackendTest, StalledActivationClearsPendingWorkAndWindowCaches) {
+  QSignalSpy snapshots(backend_.get(), &CompositorBackend::snapshotReady);
+  finishRefresh(R"({"type":"root","nodes":[{"type":"con","id":101,"pid":42,"name":"A"}],"floating_nodes":[]})");
+  ASSERT_EQ(backend_->requestWindowActivation({.process_lineage = {42}}), WindowActivationResult::Accepted);
+  EXPECT_EQ(nextRequest().type, 0U);
+  backend_->activateNumberedSlot(4);
+  QTRY_COMPARE_WITH_TIMEOUT(snapshots.count(), 2, 3800);
+  EXPECT_FALSE(qvariant_cast<CompositorSnapshot>(snapshots.last().first()).connected);
+  EXPECT_EQ(backend_->requestWindowActivation({.process_lineage = {42}}), WindowActivationResult::Disconnected);
+  EXPECT_EQ(backend_->requestWindowCommand("101", WindowCommand::Activate), WindowCommandResult::InvalidWindow);
+}
+
+TEST_F(SwayFixture, PartialFixtureSetupCanBeTornDown) {
+  backend_ = std::make_unique<SwayBackend>(QStringLiteral("/nonexistent/sway.sock"));
+  backend_->start();
+  EXPECT_EQ(request_, nullptr);
+  EXPECT_EQ(subscription_, nullptr);
 }

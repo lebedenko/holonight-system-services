@@ -1,6 +1,7 @@
 #include "HyprlandIpcClient.h"
 
 #include <QLoggingCategory>
+#include <QScopedValueRollback>
 
 #include <algorithm>
 #include <utility>
@@ -18,12 +19,24 @@ HyprlandIpcClient::HyprlandIpcClient(QString service_name, QString event_socket_
       command_socket_path_(std::move(command_socket_path)),
       use_abstract_namespace_(use_abstract_namespace) {}
 
-void HyprlandIpcClient::connectEventStream() {
+void HyprlandIpcClient::retireEventSocket() {
+  event_buffer_.clear();
   if (event_socket_ != nullptr) {
     event_socket_->disconnect(this);
+    if (connect_timeout_ != nullptr) {
+      connect_timeout_->stop();
+      connect_timeout_ = nullptr;
+    }
     event_socket_->deleteLater();
     event_socket_ = nullptr;
-    connect_timeout_ = nullptr;
+  }
+}
+
+void HyprlandIpcClient::connectEventStream() {
+  retireEventSocket();
+  if (reconnect_timer_ != nullptr) {
+    reconnect_timer_->stop();
+    reconnect_scheduled_ = false;
   }
 
   const QString path = resolvedEventSocketPath();
@@ -41,20 +54,19 @@ void HyprlandIpcClient::connectEventStream() {
   connect(event_socket_, &QLocalSocket::readyRead, this, &HyprlandIpcClient::onEventSocketReadable);
   connect(event_socket_, &QLocalSocket::disconnected, this, &HyprlandIpcClient::onEventSocketDisconnected);
   connect(event_socket_, &QLocalSocket::errorOccurred, this, &HyprlandIpcClient::onEventSocketError);
-  event_socket_->connectToServer(path, QIODeviceBase::ReadOnly);
-
   connect_timeout_ = new QTimer(event_socket_);
   connect_timeout_->setSingleShot(true);
-  connect(connect_timeout_, &QTimer::timeout, this, [this] {
-    if (event_socket_ == nullptr || event_socket_->state() == QLocalSocket::ConnectedState) {
+  connect(connect_timeout_, &QTimer::timeout, this, [this, socket = event_socket_] {
+    if (socket != event_socket_ || event_socket_->state() == QLocalSocket::ConnectedState) {
       return;
     }
     qCWarning(lcHyprlandIpcClient) << service_name_
                                    << "event socket connection timed out:" << event_socket_->errorString();
-    event_socket_->abort();
+    retireEventSocket();
     scheduleReconnect();
   });
   connect_timeout_->start(kConnectTimeoutMs);
+  event_socket_->connectToServer(path, QIODeviceBase::ReadOnly);
 }
 
 bool HyprlandIpcClient::runCommand(const QByteArray& command, CommandCompletePredicate is_complete) {
@@ -80,15 +92,18 @@ bool HyprlandIpcClient::runCommand(const QByteArray& command, CommandCompletePre
   connect(command_socket_, &QLocalSocket::readyRead, this, &HyprlandIpcClient::onCommandSocketReadable);
   connect(command_socket_, &QLocalSocket::disconnected, this, &HyprlandIpcClient::onCommandSocketDisconnected);
   connect(command_socket_, &QLocalSocket::errorOccurred, this, &HyprlandIpcClient::onCommandSocketError);
-  command_socket_->connectToServer(path, QIODeviceBase::ReadWrite);
-
   command_timeout_ = new QTimer(command_socket_);
   command_timeout_->setSingleShot(true);
-  connect(command_timeout_, &QTimer::timeout, this, [this] {
+  connect(command_timeout_, &QTimer::timeout, this, [this, socket = command_socket_] {
+    if (socket != command_socket_) {
+      return;
+    }
     qCWarning(lcHyprlandIpcClient) << service_name_ << "command socket timed out";
     finishCommand(false);
   });
   command_timeout_->start(command_timeout_ms_);
+  QScopedValueRollback submitting(submitting_command_, true);
+  command_socket_->connectToServer(path, QIODeviceBase::ReadWrite);
   return true;
 }
 
@@ -122,13 +137,8 @@ void HyprlandIpcClient::onEventSocketReadable() {
     return;
   }
 
-  const QByteArray chunk = active_socket->read(kEventReadChunkSize);
-  if (chunk.isEmpty()) {
-    return;
-  }
-
-  event_buffer_.append(chunk);
-  while (true) {
+  event_buffer_.append(active_socket->readAll());
+  while (active_socket == event_socket_) {
     const qsizetype newline = event_buffer_.indexOf('\n');
     if (newline < 0) {
       break;
@@ -159,17 +169,19 @@ void HyprlandIpcClient::onEventSocketDisconnected() {
   }
 
   qCWarning(lcHyprlandIpcClient) << service_name_ << "event socket disconnected";
-  emit eventStreamDisconnected();
+  retireEventSocket();
   scheduleReconnect();
+  emit eventStreamDisconnected();
 }
 
-void HyprlandIpcClient::onEventSocketError(QLocalSocket::LocalSocketError /*error*/) {
+void HyprlandIpcClient::onEventSocketError(QLocalSocket::LocalSocketError error) {
   auto* active_socket = qobject_cast<QLocalSocket*>(sender());
   if (active_socket == nullptr || active_socket != event_socket_) {
     return;
   }
   qCWarning(lcHyprlandIpcClient) << service_name_ << "event socket error:" << active_socket->errorString();
-  if (active_socket->state() != QLocalSocket::ConnectedState) {
+  if (error != QLocalSocket::PeerClosedError && active_socket->state() != QLocalSocket::ConnectedState) {
+    retireEventSocket();
     scheduleReconnect();
   }
 }
@@ -224,6 +236,15 @@ void HyprlandIpcClient::finishCommand(bool success) {
     command_timeout_ = nullptr;
   }
 
+  if (submitting_command_) {
+    command_socket_->disconnect(this);
+    QTimer::singleShot(0, this, [this, socket = command_socket_, success] {
+      if (socket == command_socket_) {
+        finishCommand(success);
+      }
+    });
+    return;
+  }
   const QByteArray response = command_buffer_;
   if (command_socket_ != nullptr) {
     command_socket_->disconnect(this);

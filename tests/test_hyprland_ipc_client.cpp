@@ -65,7 +65,10 @@ TEST(HyprlandIpcClient, RunCommandWarnsAndDropsWhenSignatureUnset) {
 
   QTest::ignoreMessage(QtWarningMsg,
                        R"("test" HYPRLAND_INSTANCE_SIGNATURE not set; dropping command "set_workspace 3")");
+  QSignalSpy finished(&client, &HyprlandIpcClient::commandFinished);
   EXPECT_FALSE(client.runCommand(QByteArrayLiteral("set_workspace 3")));
+  QCoreApplication::processEvents();
+  EXPECT_EQ(finished.count(), 0);
 }
 
 TEST(HyprlandIpcClient, RunCommandCompletesWithoutWarningWhenSignatureSet) {
@@ -319,4 +322,65 @@ TEST(HyprlandIpcClient, IgnoresStaleCommandSocketSignals) {
   EXPECT_EQ(finished.count(), 1);
   EXPECT_TRUE(finished.at(0).at(0).toByteArray().isEmpty());
   EXPECT_TRUE(finished.at(0).at(1).toBool());
+}
+
+TEST(HyprlandIpcClient, ImmediateFailureCompletesAfterReturnAndAllowsChaining) {
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  HyprlandIpcClient client("test", {}, dir.filePath("missing"), false);
+  QSignalSpy finished(&client, &HyprlandIpcClient::commandFinished);
+  QObject::connect(&client, &HyprlandIpcClient::commandFinished, &client, [&] {
+    if (finished.count() == 1) {
+      EXPECT_TRUE(client.runCommand("second"));
+    }
+  });
+  ASSERT_TRUE(client.runCommand("first"));
+  EXPECT_EQ(finished.count(), 0);
+  EXPECT_FALSE(client.runCommand("busy"));
+  QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 2, 1000);
+  EXPECT_FALSE(finished.first().at(1).toBool());
+  EXPECT_FALSE(finished.last().at(1).toBool());
+  EXPECT_FALSE(client.hasRunningCommand());
+}
+
+TEST(HyprlandIpcClient, RetiredCommandTimerCannotFinishNextCommand) {
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  QLocalServer server;
+  ASSERT_TRUE(server.listen(dir.filePath("cmd")));
+  HyprlandIpcClient client("test", {}, server.fullServerName(), false);
+  QSignalSpy finished(&client, &HyprlandIpcClient::commandFinished);
+  ASSERT_TRUE(client.runCommand("first"));
+  auto* timer = client.findChild<QTimer*>();
+  ASSERT_NE(timer, nullptr);
+  auto* socket = qobject_cast<QLocalSocket*>(timer->parent());
+  ASSERT_NE(socket, nullptr);
+  emit socket->disconnected();
+  ASSERT_TRUE(client.runCommand("second"));
+  ASSERT_TRUE(QMetaObject::invokeMethod(timer, "timeout", Qt::DirectConnection));
+  EXPECT_EQ(finished.count(), 1);
+  EXPECT_TRUE(client.hasRunningCommand());
+}
+
+TEST(HyprlandIpcClient, DrainsLargeBurstAndDropsPartialLineOnReconnect) {
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  QLocalServer server;
+  ASSERT_TRUE(server.listen(dir.filePath("events")));
+  HyprlandIpcClient client("test", server.fullServerName(), {}, false);
+  QSignalSpy lines(&client, &HyprlandIpcClient::eventLineReceived);
+  client.connectEventStream();
+  ASSERT_TRUE(server.waitForNewConnection(1000));
+  auto* peer = server.nextPendingConnection();
+  const QByteArray burst = QByteArray("event>>1\n").repeated(1000);
+  peer->write(burst + "old");
+  peer->flush();
+  QTRY_COMPARE_WITH_TIMEOUT(lines.count(), 1000, 1000);
+  client.connectEventStream();
+  ASSERT_TRUE(server.waitForNewConnection(1000));
+  peer = server.nextPendingConnection();
+  peer->write("fresh\n");
+  peer->flush();
+  QTRY_COMPARE_WITH_TIMEOUT(lines.count(), 1001, 1000);
+  EXPECT_EQ(lines.last().first().toByteArray(), "fresh");
 }
