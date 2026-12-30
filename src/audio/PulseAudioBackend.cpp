@@ -65,7 +65,7 @@ QString classifyBusType(const pa_proplist* proplist, const QString& device_name,
     return QStringLiteral("Bluetooth");
   }
   if (bus_str == QStringLiteral("usb")) {
-    return QStringLiteral("Digital");
+    return QStringLiteral("USB");
   }
   if (!bus_str.isEmpty()) {
     return QStringLiteral("Analog");
@@ -136,18 +136,46 @@ static void populateDeviceIdentity(AudioDevice& device, const pa_proplist* propl
   device.port_name = QString::fromUtf8(port_name != nullptr ? port_name : "");
   device.port_description = QString::fromUtf8(port_description != nullptr ? port_description : "");
 
+  device.bus = propertyValue(proplist, PA_PROP_DEVICE_BUS);
+  device.location = propertyValue(proplist, PA_PROP_DEVICE_BUS_PATH);
   const QString device_description = propertyValue(proplist, PA_PROP_DEVICE_DESCRIPTION);
-  if (device.bus_type == QStringLiteral("Digital") && !device.port_description.isEmpty()) {
-    device.display_name = device.port_description;
-  } else if (!device_description.isEmpty()) {
-    device.display_name = device_description;
-  } else if (!device.product_name.isEmpty()) {
-    device.display_name = device.product_name;
-  } else if (!device.description.isEmpty()) {
-    device.display_name = device.description;
-  } else {
-    device.display_name = device.name;
+  device.display_name = device_description.isEmpty() ? device.description : device_description;
+  if (device.display_name.isEmpty()) device.display_name = device.name;
+}
+
+template <class Info>
+static void populatePort(AudioDevice& device, const Info* info) {
+  device.card_id = info->card;
+  const auto* port = info->active_port;
+  if (port) {
+    device.port_type = static_cast<int>(port->type);
+    device.availability = port->available;
   }
+  const auto& name = device.port_name;
+  const bool input = device.type == AudioDeviceType::Source;
+  const bool headset = device.form_factor == "headset" || device.form_factor == "hands-free";
+  if (device.port_type == PA_DEVICE_PORT_TYPE_HDMI || name.contains("hdmi") || device.form_factor == "hdmi") {
+    device.connector = "HDMI";
+    device.monitor_name = propertyValue(info->proplist, "node.nick");
+    if (device.monitor_name.isEmpty()) device.monitor_name = propertyValue(info->proplist, "alsa.name");
+    device.display_name = device.monitor_name.isEmpty() ? device.port_description : device.monitor_name;
+    device.icon_name = "video-display";
+  } else if (device.port_type == PA_DEVICE_PORT_TYPE_SPDIF || name.contains("iec958") || name.contains("spdif")) {
+    device.connector = "S/PDIF";
+    device.icon_name = "audio-output-digital";
+  } else if (device.bus == "usb" || device.bus == "bluetooth") {
+    device.connector = device.bus_type;
+    if (!device.product_name.isEmpty()) device.display_name = device.product_name;
+    if (input && headset) device.display_name += " mic";
+    if (!input && headset) device.icon_name = "audio-headset";
+  } else if (input && !device.port_description.isEmpty()) {
+    device.display_name = device.port_description;
+    if (name == "analog-input-front-mic") device.display_name = "Front microphone";
+  }
+  if (device.display_name == "Built-in Audio") device.display_name = "Built-in audio";
+  if (input) device.icon_name = "audio-input-microphone";
+  device.stereo_test = pa_channel_map_has_position(&info->channel_map, PA_CHANNEL_POSITION_FRONT_LEFT) &&
+                       pa_channel_map_has_position(&info->channel_map, PA_CHANNEL_POSITION_FRONT_RIGHT);
 }
 
 void PulseAudioBackend::setPulseAudioSystem(PulseAudioSystem* sys) { s_pa_system = sys; }
@@ -193,6 +221,18 @@ struct PulseAudioBackend::Impl {
   };
 
   std::list<VolumeRequest> requests;
+  struct Move {
+    Impl* owner;
+    AudioStreamType type;
+    uint32_t stream;
+    uint32_t target;
+    Operation operation;
+  };
+  std::list<Move> moves;
+  QHash<uint32_t, QHash<QString, QString>> monitor_products;
+  void move(AudioStreamType type, uint32_t stream, uint32_t target);
+  static void cardCallback(pa_context*, const pa_card_info*, int, void*);
+  static void moveCallback(pa_context*, int, void*);
   PulseAudioBackend* backend{nullptr};
   bool started{false};
   PulseHandle<pa_threaded_mainloop, &PulseAudioSystem::threaded_mainloop_free> mainloop;
@@ -270,6 +310,7 @@ struct PulseAudioBackend::Impl {
   static void sourceOutputChangedCallback(pa_context* ctx, const pa_source_output_info* info, int eol, void* userdata);
   static void setSinkVolumeCallback(pa_context* ctx, const pa_sink_info* info, int eol, void* userdata);
   static void setSourceVolumeCallback(pa_context* ctx, const pa_source_info* info, int eol, void* userdata);
+  static void setRecordingVolumeCallback(pa_context*, const pa_source_output_info*, int, void*);
   static void setSinkInputVolumeCallback(pa_context* ctx, const pa_sink_input_info* info, int eol, void* userdata);
 
   static void levelStreamStateCallback(pa_stream* stream, void* userdata);
@@ -299,6 +340,11 @@ AudioDevice PulseAudioBackend::Impl::sinkToDevice(const pa_sink_info* info) cons
   populateDeviceIdentity(dev, info->proplist, info->active_port != nullptr ? info->active_port->name : nullptr,
                          info->active_port != nullptr ? info->active_port->description : nullptr);
   dev.icon_name = iconNameFromProplist(info->proplist, /*is_sink=*/true, dev.name, active_port_name);
+  populatePort(dev, info);
+  if (dev.connector == "HDMI") {
+    const auto product = monitor_products.value(dev.card_id).value(dev.port_name);
+    if (!product.isEmpty()) dev.monitor_name = dev.display_name = product;
+  }
   if (dev.bus_type == QStringLiteral("Bluetooth")) {
     dev.codec = bluetoothCodecFromProplist(info->proplist);
   }
@@ -315,6 +361,7 @@ AudioDevice PulseAudioBackend::Impl::sourceToDevice(const pa_source_info* info) 
   dev.muted = info->mute != 0;
   dev.is_default = (dev.name == default_source_name);
   dev.type = AudioDeviceType::Source;
+  dev.monitor_of_sink = info->monitor_of_sink;
   dev.channel_count = static_cast<uint8_t>(info->channel_map.channels);
   dev.sample_rate = info->sample_spec.rate;
   const QString active_port_name =
@@ -325,6 +372,7 @@ AudioDevice PulseAudioBackend::Impl::sourceToDevice(const pa_source_info* info) 
   populateDeviceIdentity(dev, info->proplist, info->active_port != nullptr ? info->active_port->name : nullptr,
                          info->active_port != nullptr ? info->active_port->description : nullptr);
   dev.icon_name = iconNameFromProplist(info->proplist, /*is_sink=*/false, dev.name, active_port_name);
+  populatePort(dev, info);
   if (dev.bus_type == QStringLiteral("Bluetooth")) {
     dev.codec = bluetoothCodecFromProplist(info->proplist);
   }
@@ -458,6 +506,12 @@ AudioStream PulseAudioBackend::Impl::sinkInputToStream(const pa_sink_input_info*
   stream.volume = volumeToPercent(pa_cvolume_avg(&info->volume));
   stream.muted = info->mute != 0;
   stream.type = AudioStreamType::SinkInput;
+  stream.corked = info->corked;
+  stream.has_volume = info->has_volume;
+  stream.volume_writable = info->volume_writable;
+  stream.internal = stream.name == "holonight-shell-input-level" || stream.name == "holonight-audio-test" ||
+                    propertyValue(info->proplist, "holonight.audio.internal") == "1";
+  stream.movable = !stream.internal;
   return stream;
 }
 
@@ -477,6 +531,12 @@ AudioStream PulseAudioBackend::Impl::sourceOutputToStream(const pa_source_output
   stream.volume = volumeToPercent(pa_cvolume_avg(&info->volume));
   stream.muted = info->mute != 0;
   stream.type = AudioStreamType::SourceOutput;
+  stream.corked = info->corked;
+  stream.has_volume = info->has_volume;
+  stream.volume_writable = info->volume_writable;
+  stream.internal = stream.name == "holonight-shell-input-level" || stream.name == "holonight-audio-test" ||
+                    propertyValue(info->proplist, "holonight.audio.internal") == "1";
+  stream.movable = !stream.internal;
   return stream;
 }
 
@@ -487,12 +547,13 @@ AudioStream PulseAudioBackend::Impl::sourceOutputToStream(const pa_source_output
 void PulseAudioBackend::Impl::onContextReady() {
   const int subscription_mask = PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SOURCE |
                                 PA_SUBSCRIPTION_MASK_SINK_INPUT | PA_SUBSCRIPTION_MASK_SOURCE_OUTPUT |
-                                PA_SUBSCRIPTION_MASK_SERVER;
+                                PA_SUBSCRIPTION_MASK_SERVER | PA_SUBSCRIPTION_MASK_CARD;
   // PulseAudio defines this C enum as a combinable bitmask.
   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
   const auto subscription_flags = static_cast<pa_subscription_mask_t>(subscription_mask);
   const Operation operation(pulseSystem()->pa_context_subscribe(context.get(), subscription_flags, nullptr, nullptr));
 
+  const Operation cards(pulseSystem()->pa_context_get_card_info_list(context.get(), cardCallback, this));
   queryServerInfo();
 
   post([](auto* self) {
@@ -519,6 +580,9 @@ void PulseAudioBackend::Impl::teardownContext() {
     pulseSystem()->pa_operation_cancel(request.operation.get());
   }
   requests.clear();
+  for (const auto& request : moves) pulseSystem()->pa_operation_cancel(request.operation.get());
+  moves.clear();
+  monitor_products.clear();
   pulseSystem()->pa_context_set_state_callback(context.get(), nullptr, nullptr);
   pulseSystem()->pa_context_set_subscribe_callback(context.get(), nullptr, nullptr);
   pulseSystem()->pa_context_disconnect(context.get());
@@ -648,6 +712,15 @@ void PulseAudioBackend::Impl::subscribeCallback(pa_context* ctx, pa_subscription
     impl->handleSinkInputEvent(ctx, evt, idx);
   } else if (facility == PA_SUBSCRIPTION_EVENT_SOURCE_OUTPUT) {
     impl->handleSourceOutputEvent(ctx, evt, idx);
+  } else if (facility == PA_SUBSCRIPTION_EVENT_CARD) {
+    if (evt == PA_SUBSCRIPTION_EVENT_REMOVE) {
+      impl->monitor_products.remove(idx);
+      impl->post([idx](auto* self) { emit self->cardRemoved(idx); });
+    } else {
+      const Operation card(pulseSystem()->pa_context_get_card_info_by_index(ctx, idx, cardCallback, impl));
+      impl->querySinks();
+      impl->querySources();
+    }
   } else if (facility == PA_SUBSCRIPTION_EVENT_SERVER) {
     impl->queryServerInfo();
   }
@@ -1038,13 +1111,110 @@ void PulseAudioBackend::setStreamMuted(uint32_t idx, bool muted) {
       pulseSystem()->pa_context_set_sink_input_mute(impl_->context.get(), idx, muted ? 1 : 0, nullptr, nullptr));
 }
 
-void PulseAudioBackend::moveStreamToDevice(uint32_t stream_idx, uint32_t device_idx) {
-  if (impl_->context == nullptr || impl_->mainloop == nullptr) {
+void PulseAudioBackend::Impl::cardCallback(pa_context*, const pa_card_info* info, int eol, void* data) {
+  if (eol || !info) return;
+  auto* impl = static_cast<Impl*>(data);
+  const auto* props = info->proplist;
+  QVariantMap card{{"id", info->index},
+                   {"name", QString::fromUtf8(info->name)},
+                   {"model", propertyValue(props, PA_PROP_DEVICE_DESCRIPTION)},
+                   {"vendor", propertyValue(props, PA_PROP_DEVICE_VENDOR_NAME)},
+                   {"bus", propertyValue(props, PA_PROP_DEVICE_BUS)},
+                   {"vendorId", propertyValue(props, PA_PROP_DEVICE_VENDOR_ID)},
+                   {"productId", propertyValue(props, PA_PROP_DEVICE_PRODUCT_ID)},
+                   {"alsa", propertyValue(props, "api.alsa.card")},
+                   {"serial", propertyValue(props, "object.serial")},
+                   {"location", propertyValue(props, PA_PROP_DEVICE_BUS_PATH)}};
+  if (card["model"] == "Built-in Audio") card["model"] = "Built-in audio";
+  if (info->active_profile2) card["active"] = QString::fromUtf8(info->active_profile2->name);
+  QVariantList profiles, ports;
+  for (uint32_t i = 0; i < info->n_profiles && info->profiles2; ++i) {
+    const auto* p = info->profiles2[i];
+    profiles.append(QVariantMap{{"name", QString::fromUtf8(p->name)},
+                                {"description", QString::fromUtf8(p->description)},
+                                {"available", p->available != 0},
+                                {"outputs", p->n_sinks},
+                                {"inputs", p->n_sources}});
+  }
+  for (uint32_t i = 0; i < info->n_ports; ++i) {
+    const auto* p = info->ports[i];
+    ports.append(QVariantMap{{"name", QString::fromUtf8(p->name)},
+                             {"description", QString::fromUtf8(p->description)},
+                             {"availability", p->available},
+                             {"type", p->type},
+                             {"product", propertyValue(p->proplist, PA_PROP_DEVICE_PRODUCT_NAME)}});
+  }
+  auto& products = impl->monitor_products[info->index];
+  products.clear();
+  for (const auto& port : ports)
+    products.insert(port.toMap().value("name").toString(), port.toMap().value("product").toString());
+  card["profiles"] = profiles;
+  card["ports"] = ports;
+  impl->post([card](auto* self) { emit self->cardChanged(card); });
+}
+
+void PulseAudioBackend::Impl::moveCallback(pa_context*, int success, void* data) {
+  auto* request = static_cast<Move*>(data);
+  auto* impl = request->owner;
+  if (!success) {
+    impl->post([type = request->type, stream = request->stream, target = request->target](auto* self) {
+      emit self->moveFailed(type, stream, target);
+    });
+  }
+  impl->moves.remove_if([request](const auto& pending) { return &pending == request; });
+}
+
+void PulseAudioBackend::Impl::move(AudioStreamType type, uint32_t stream, uint32_t target) {
+  if (!context || !mainloop) {
+    emit backend->moveFailed(type, stream, target);
     return;
   }
+  MainloopLock lock(mainloop.get());
+  auto& request = moves.emplace_back(this, type, stream, target, Operation{});
+  auto* system = pulseSystem();
+  request.operation.reset(
+      type == AudioStreamType::SourceOutput
+          ? system->pa_context_move_source_output_by_index(context.get(), stream, target, moveCallback, &request)
+          : system->pa_context_move_sink_input_by_index(context.get(), stream, target, moveCallback, &request));
+  if (!request.operation) moveCallback(nullptr, 0, &request);
+}
+
+void PulseAudioBackend::moveStreamToDevice(uint32_t stream, uint32_t target) {
+  impl_->move(AudioStreamType::SinkInput, stream, target);
+}
+
+void PulseAudioBackend::moveStreamToSource(uint32_t stream, uint32_t target) {
+  impl_->move(AudioStreamType::SourceOutput, stream, target);
+}
+
+void PulseAudioBackend::Impl::setRecordingVolumeCallback(pa_context* ctx, const pa_source_output_info* info, int eol,
+                                                         void* data) {
+  auto* request = static_cast<VolumeRequest*>(data);
+  if (eol || !info) {
+    request->owner->finishRequest(request);
+    return;
+  }
+  if (!info->has_volume || !info->volume_writable) return;
+  pa_cvolume volume;
+  pa_cvolume_set(&volume, info->volume.channels, volumeFromPercent(request->percent));
+  const Operation operation(
+      pulseSystem()->pa_context_set_source_output_volume(ctx, info->index, &volume, nullptr, nullptr));
+}
+
+void PulseAudioBackend::setRecordingVolume(uint32_t stream, int percent) {
+  if (!impl_->context || !impl_->mainloop) return;
   MainloopLock lock(impl_->mainloop.get());
-  const Operation operation(pulseSystem()->pa_context_move_sink_input_by_index(impl_->context.get(), stream_idx,
-                                                                               device_idx, nullptr, nullptr));
+  auto& request = impl_->requests.emplace_back(impl_.get(), percent, Operation{});
+  request.operation.reset(pulseSystem()->pa_context_get_source_output_info(impl_->context.get(), stream,
+                                                                           Impl::setRecordingVolumeCallback, &request));
+  if (!request.operation) impl_->requests.pop_back();
+}
+
+void PulseAudioBackend::setRecordingMuted(uint32_t stream, bool muted) {
+  if (!impl_->context || !impl_->mainloop) return;
+  MainloopLock lock(impl_->mainloop.get());
+  const Operation operation(
+      pulseSystem()->pa_context_set_source_output_mute(impl_->context.get(), stream, muted, nullptr, nullptr));
 }
 
 }  // namespace HoloNight::System

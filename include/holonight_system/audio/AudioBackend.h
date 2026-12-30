@@ -36,7 +36,14 @@ class AudioBackend : public QObject {
   virtual void setStreamMuted(uint32_t idx, bool muted) = 0;
   virtual void moveStreamToDevice(uint32_t stream_idx, uint32_t device_idx) = 0;
 
+  virtual void moveStreamToSource(uint32_t, uint32_t) {}
+  virtual void setRecordingVolume(uint32_t, int) {}
+  virtual void setRecordingMuted(uint32_t, bool) {}
+
  Q_SIGNALS:
+  void cardChanged(QVariantMap card);
+  void cardRemoved(uint32_t id);
+  void moveFailed(AudioStreamType type, uint32_t stream, uint32_t target);
   void deviceAdded(AudioDevice device);
   void sinkRemoved(uint32_t idx);
   void sourceRemoved(uint32_t idx);

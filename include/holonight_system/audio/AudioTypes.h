@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QString>
+#include <QVariantMap>
 
 #include <cstdint>
 
@@ -32,6 +33,15 @@ struct AudioDevice {
   uint32_t sample_rate{0};
   QString codec;
   QString icon_name;
+  uint32_t card_id{UINT32_MAX};
+  uint32_t monitor_of_sink{UINT32_MAX};
+  QString bus;
+  QString connector;
+  QString location;
+  QString monitor_name;
+  int port_type{0};
+  int availability{0};  // PulseAudio: unknown, unavailable, available
+  bool stereo_test{false};
 };
 
 struct AudioStream {
@@ -45,6 +55,11 @@ struct AudioStream {
   AudioStreamType type{AudioStreamType::SinkInput};
   QString application_id;
   QString process_binary;
+  bool corked{false};
+  bool internal{false};
+  bool has_volume{true};
+  bool volume_writable{true};
+  bool movable{true};
 };
 
 }  // namespace HoloNight::System

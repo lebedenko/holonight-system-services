@@ -2,6 +2,21 @@
 
 namespace HoloNight::System {
 
+namespace {
+QString applicationKey(const AudioStream& stream) {
+  if (!stream.application_id.trimmed().isEmpty()) return "id:" + stream.application_id.trimmed();
+  if (!stream.process_binary.trimmed().isEmpty()) return "binary:" + stream.process_binary.trimmed();
+  if (!stream.application.trimmed().isEmpty()) return "name:" + stream.application.trimmed();
+  return "stream:" + QString::number(stream.id) + (stream.type == AudioStreamType::SourceOutput ? ":input" : "");
+}
+
+QString applicationName(const AudioStream& stream) {
+  if (!stream.application.trimmed().isEmpty()) return stream.application.trimmed();
+  if (!stream.process_binary.trimmed().isEmpty()) return stream.process_binary.trimmed();
+  return stream.application_id.trimmed();
+}
+}  // namespace
+
 AudioStreamModel::AudioStreamModel(QObject* parent) : QAbstractListModel(parent) {}
 
 int AudioStreamModel::rowCount(const QModelIndex& parent) const {
@@ -35,6 +50,20 @@ QVariant AudioStreamModel::data(const QModelIndex& index, int role) const {
       return stream.process_binary;
     case Role::CurrentDevice:
       return stream.device;
+    case Role::Corked:
+      return stream.corked;
+    case Role::Internal:
+      return stream.internal;
+    case Role::HasVolume:
+      return stream.has_volume;
+    case Role::VolumeWritable:
+      return stream.volume_writable;
+    case Role::Movable:
+      return stream.movable;
+    case Role::ApplicationKey:
+      return applicationKey(stream);
+    case Role::ApplicationName:
+      return applicationName(stream);
     default:
       return {};
   }
@@ -51,8 +80,28 @@ QHash<int, QByteArray> AudioStreamModel::roleNames() const {
       {static_cast<int>(Role::CurrentDevice), "currentDevice"},
       {static_cast<int>(Role::ApplicationId), "applicationId"},
       {static_cast<int>(Role::ProcessBinary), "processBinary"},
+      {static_cast<int>(Role::Corked), "corked"},
+      {static_cast<int>(Role::Internal), "internal"},
+      {static_cast<int>(Role::HasVolume), "hasVolume"},
+      {static_cast<int>(Role::VolumeWritable), "volumeWritable"},
+      {static_cast<int>(Role::Movable), "movable"},
+      {static_cast<int>(Role::ApplicationKey), "applicationKey"},
+      {static_cast<int>(Role::ApplicationName), "applicationName"},
   };
   return kRoles;
+}
+
+QVariantList AudioStreamModel::rows() const {
+  QVariantList result;
+  const auto roles = roleNames();
+  for (int row = 0; row < rowCount(); ++row) {
+    QVariantMap values;
+    for (auto it = roles.cbegin(); it != roles.cend(); ++it) {
+      values.insert(QString::fromUtf8(it.value()), data(index(row), it.key()));
+    }
+    result.append(values);
+  }
+  return result;
 }
 
 void AudioStreamModel::applyAdd(const AudioStream& stream) {

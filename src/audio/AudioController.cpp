@@ -14,14 +14,29 @@ AudioController::AudioController(std::unique_ptr<AudioBackend> backend, QObject*
       inputs_(new AudioDeviceModel(this)),
       playback_streams_(new AudioStreamModel(this)),
       recording_streams_(new AudioStreamModel(this)),
-      backend_(std::move(backend)) {}
+      backend_(std::move(backend)) {
+  connectModels();
+}
 
 AudioController::AudioController([[maybe_unused]] SkipInitTag tag, QObject* parent)
     : QObject(parent),
       outputs_(new AudioDeviceModel(this)),
       inputs_(new AudioDeviceModel(this)),
       playback_streams_(new AudioStreamModel(this)),
-      recording_streams_(new AudioStreamModel(this)) {}
+      recording_streams_(new AudioStreamModel(this)) {
+  connectModels();
+}
+
+void AudioController::connectModels() {
+  for (auto* model :
+       {static_cast<QAbstractItemModel*>(inputs_), static_cast<QAbstractItemModel*>(outputs_),
+        static_cast<QAbstractItemModel*>(playback_streams_), static_cast<QAbstractItemModel*>(recording_streams_)}) {
+    connect(model, &QAbstractItemModel::dataChanged, this, &AudioController::refreshRoutes);
+    connect(model, &QAbstractItemModel::rowsInserted, this, &AudioController::refreshRoutes);
+    connect(model, &QAbstractItemModel::rowsRemoved, this, &AudioController::refreshRoutes);
+    connect(model, &QAbstractItemModel::modelReset, this, &AudioController::refreshRoutes);
+  }
+}
 
 AudioController::~AudioController() {
   if (backend_ != nullptr) {
@@ -52,6 +67,16 @@ void AudioController::start() {
   connect(backend_.get(), &AudioBackend::streamChanged, this, &AudioController::onStreamChanged);
   connect(backend_.get(), &AudioBackend::inputLevelChanged, this, &AudioController::applyInputLevel);
 
+  connect(backend_.get(), &AudioBackend::cardChanged, this, [this](const QVariantMap& card) {
+    cards_.removeIf([&](const auto& value) { return value.toMap().value("id") == card.value("id"); });
+    cards_.append(card);
+    emit cardsChanged();
+  });
+  connect(backend_.get(), &AudioBackend::cardRemoved, this, [this](uint32_t id) {
+    cards_.removeIf([&](const auto& value) { return value.toMap().value("id").toUInt() == id; });
+    emit cardsChanged();
+  });
+  connect(backend_.get(), &AudioBackend::moveFailed, this, &AudioController::moveFailed);
   backend_->start();
 }
 
@@ -64,24 +89,42 @@ void AudioController::setVolume(int percent) {
 
 void AudioController::setDefaultOutput(uint32_t idx) {
   if (backend_ != nullptr) {
+    for (const auto& row : outputs_->rows()) {
+      if (row.toMap().value("deviceId").toUInt() == idx) {
+        setDefaultOutputByName(row.toMap().value("name").toString());
+        return;
+      }
+    }
     backend_->setDefaultOutput(idx);
   }
 }
 
 void AudioController::setDefaultInput(uint32_t idx) {
   if (backend_ != nullptr) {
+    for (const auto& row : inputs_->rows()) {
+      if (row.toMap().value("deviceId").toUInt() == idx) {
+        setDefaultInputByName(row.toMap().value("name").toString());
+        return;
+      }
+    }
     backend_->setDefaultInput(idx);
   }
 }
 
 void AudioController::setDefaultOutputByName(const QString& name) {
   if (backend_ != nullptr) {
+    for (const auto& row : outputs_->rows()) {
+      if (row.toMap().value("name") == name && !row.toMap().value("selectable").toBool()) return;
+    }
     backend_->setDefaultOutputByName(name);
   }
 }
 
 void AudioController::setDefaultInputByName(const QString& name) {
   if (backend_ != nullptr) {
+    for (const auto& row : inputs_->rows()) {
+      if (row.toMap().value("name") == name && !row.toMap().value("selectable").toBool()) return;
+    }
     backend_->setDefaultInputByName(name);
   }
 }
@@ -137,8 +180,41 @@ void AudioController::moveStreamToOutput(uint32_t stream_idx, uint32_t sink_idx)
 
 void AudioController::moveStreamToInput(uint32_t stream_idx, uint32_t source_idx) {
   if (backend_ != nullptr) {
-    backend_->moveStreamToDevice(stream_idx, source_idx);
+    backend_->moveStreamToSource(stream_idx, source_idx);
   }
+}
+
+void AudioController::setRecordingVolume(uint32_t id, int percent) {
+  if (backend_) backend_->setRecordingVolume(id, percent);
+}
+
+void AudioController::setRecordingMuted(uint32_t id, bool muted) {
+  if (backend_) backend_->setRecordingMuted(id, muted);
+}
+
+void AudioController::refreshRoutes() {
+  QVariantList next;
+  for (bool recording : {false, true}) {
+    const auto devices = (recording ? inputs_ : outputs_)->rows();
+    const auto streams = (recording ? recording_streams_ : playback_streams_)->rows();
+    for (const auto& value : streams) {
+      auto route = value.toMap();
+      if (route.value("internal").toBool() || route.value("corked").toBool()) continue;
+      route["recording"] = recording;
+      for (const auto& device : devices) {
+        const auto endpoint = device.toMap();
+        if (endpoint.value("deviceId") != route.value("currentDevice")) continue;
+        route["endpoint"] = endpoint;
+        route["different"] = !endpoint.value("isDefault").toBool();
+        break;
+      }
+      if (recording && !route.contains("endpoint")) continue;
+      next.append(route);
+    }
+  }
+  if (next == routes_) return;
+  routes_ = next;
+  emit routesChanged();
 }
 
 void AudioController::startInputLevelMonitoring() {
@@ -184,6 +260,8 @@ void AudioController::applyInputLevel(int value) {
 
 void AudioController::setAvailable(bool value) {
   if (!value) {
+    cards_.clear();
+    emit cardsChanged();
     outputs_->clear();
     inputs_->clear();
     if (default_output_id_ != kInvalidId) {
@@ -212,6 +290,10 @@ void AudioController::onDeviceAdded(const AudioDevice& device) {
 void AudioController::onDeviceChanged(const AudioDevice& device) {
   AudioDeviceModel* model = (device.type == AudioDeviceType::Sink) ? outputs_ : inputs_;
   model->applyChange(device);
+  if (device.type == AudioDeviceType::Sink && !device.is_default && device.id == default_output_id_) {
+    default_output_id_ = kInvalidId;
+    emit defaultOutputIdChanged();
+  }
   if (device.is_default) {
     applyDefaultDeviceState(device);
   }

@@ -24,6 +24,13 @@ class AudioStreamModel : public QAbstractListModel {
     CurrentDevice,
     ApplicationId,
     ProcessBinary,
+    Corked,
+    Internal,
+    HasVolume,
+    VolumeWritable,
+    Movable,
+    ApplicationKey,
+    ApplicationName,
   };
 
   explicit AudioStreamModel(QObject* parent = nullptr);
@@ -32,6 +39,7 @@ class AudioStreamModel : public QAbstractListModel {
   [[nodiscard]] QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;
   [[nodiscard]] QHash<int, QByteArray> roleNames() const override;
 
+  [[nodiscard]] QVariantList rows() const;
   void applyAdd(const AudioStream& stream);
   void applyChange(const AudioStream& stream);
   void applyRemove(uint32_t stream_id);

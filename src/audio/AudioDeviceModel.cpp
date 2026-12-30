@@ -1,8 +1,34 @@
 #include "AudioDeviceModel.h"
 
+#include <algorithm>
+
 namespace HoloNight::System {
 
 namespace {
+QString details(const AudioDevice& dev) {
+  QStringList parts;
+  if (dev.bus == "usb" || dev.bus == "bluetooth") {
+    QString vendor = dev.vendor_name.section(',', 0, 0).trimmed();
+    if (!vendor.isEmpty() && !dev.display_name.startsWith(vendor, Qt::CaseInsensitive)) parts << vendor;
+    parts << (dev.bus == "bluetooth" ? "Bluetooth" : dev.form_factor == "headset" ? "USB receiver" : "USB");
+  } else if (dev.connector == "HDMI" || dev.connector == "S/PDIF") {
+    parts << dev.connector;
+  } else if (dev.form_factor == "internal" || dev.display_name == "Built-in audio") {
+    if (dev.display_name != "Built-in audio") parts << "Built-in audio";
+  } else if (!dev.port_description.isEmpty() && dev.port_description != dev.display_name) {
+    parts << dev.port_description;
+  }
+  if (dev.availability == 1)
+    parts << "Jack unavailable";
+  else if (dev.channel_count == 1)
+    parts << "Mono";
+  else if (dev.channel_count == 2)
+    parts << "Stereo";
+  else if (dev.channel_count > 2)
+    parts << QString::number(dev.channel_count) + " channels";
+  return parts.join(" · ");
+}
+
 QList<int> changedRoles(const AudioDevice& previous, const AudioDevice& current) {
   QList<int> roles;
   const auto append_if_changed = [&roles](bool changed, AudioDeviceModel::Role role) {
@@ -28,6 +54,17 @@ QList<int> changedRoles(const AudioDevice& previous, const AudioDevice& current)
   append_if_changed(previous.sample_rate != current.sample_rate, AudioDeviceModel::Role::SampleRate);
   append_if_changed(previous.codec != current.codec, AudioDeviceModel::Role::Codec);
   append_if_changed(previous.icon_name != current.icon_name, AudioDeviceModel::Role::IconName);
+  append_if_changed(previous.card_id != current.card_id, AudioDeviceModel::Role::CardId);
+  append_if_changed(previous.bus != current.bus, AudioDeviceModel::Role::Bus);
+  append_if_changed(previous.connector != current.connector, AudioDeviceModel::Role::Connector);
+  append_if_changed(previous.port_type != current.port_type, AudioDeviceModel::Role::PortType);
+  append_if_changed(previous.availability != current.availability, AudioDeviceModel::Role::Availability);
+  append_if_changed(previous.monitor_of_sink != current.monitor_of_sink, AudioDeviceModel::Role::MonitorOfSink);
+  append_if_changed(previous.stereo_test != current.stereo_test, AudioDeviceModel::Role::StereoTest);
+  append_if_changed(previous.monitor_name != current.monitor_name, AudioDeviceModel::Role::MonitorName);
+  append_if_changed(previous.location != current.location, AudioDeviceModel::Role::Location);
+  if (previous.availability != current.availability) roles.append(static_cast<int>(AudioDeviceModel::Role::Selectable));
+  if (details(previous) != details(current)) roles.append(static_cast<int>(AudioDeviceModel::Role::Details));
   return roles;
 }
 }  // namespace
@@ -53,8 +90,16 @@ QVariant AudioDeviceModel::data(const QModelIndex& index, int role) const {
       return dev.name;
     case Role::Description:
       return dev.description;
-    case Role::DisplayName:
-      return dev.display_name;
+    case Role::DisplayName: {
+      const auto count = std::ranges::count(devices_, dev.display_name, &AudioDevice::display_name);
+      if (count < 2) return dev.display_name;
+      const auto location = dev.location.isEmpty() ? dev.port_description : dev.location;
+      const auto same = std::ranges::count_if(devices_, [&](const auto& other) {
+        return other.display_name == dev.display_name && other.location == dev.location &&
+               other.port_description == dev.port_description;
+      });
+      return dev.display_name + " · " + (location.isEmpty() || same > 1 ? QString::number(dev.id) : location);
+    }
     case Role::RawDescription:
       return dev.raw_description;
     case Role::VendorName:
@@ -83,6 +128,28 @@ QVariant AudioDeviceModel::data(const QModelIndex& index, int role) const {
       return dev.codec;
     case Role::IconName:
       return dev.icon_name;
+    case Role::CardId:
+      return dev.card_id;
+    case Role::Bus:
+      return dev.bus;
+    case Role::Connector:
+      return dev.connector;
+    case Role::PortType:
+      return dev.port_type;
+    case Role::Availability:
+      return dev.availability;
+    case Role::MonitorOfSink:
+      return dev.monitor_of_sink;
+    case Role::StereoTest:
+      return dev.stereo_test;
+    case Role::MonitorName:
+      return dev.monitor_name;
+    case Role::Location:
+      return dev.location;
+    case Role::Details:
+      return details(dev);
+    case Role::Selectable:
+      return dev.availability != 1;
     default:
       return {};
   }
@@ -108,8 +175,32 @@ QHash<int, QByteArray> AudioDeviceModel::roleNames() const {
       {static_cast<int>(Role::SampleRate), "sampleRate"},
       {static_cast<int>(Role::Codec), "codec"},
       {static_cast<int>(Role::IconName), "iconName"},
+      {static_cast<int>(Role::CardId), "cardId"},
+      {static_cast<int>(Role::Bus), "bus"},
+      {static_cast<int>(Role::Connector), "connector"},
+      {static_cast<int>(Role::PortType), "portType"},
+      {static_cast<int>(Role::Availability), "availability"},
+      {static_cast<int>(Role::MonitorOfSink), "monitorOfSink"},
+      {static_cast<int>(Role::StereoTest), "stereoTest"},
+      {static_cast<int>(Role::MonitorName), "monitorName"},
+      {static_cast<int>(Role::Location), "location"},
+      {static_cast<int>(Role::Details), "details"},
+      {static_cast<int>(Role::Selectable), "selectable"},
   };
   return kRoles;
+}
+
+QVariantList AudioDeviceModel::rows() const {
+  QVariantList result;
+  const auto roles = roleNames();
+  for (int row = 0; row < rowCount(); ++row) {
+    QVariantMap values;
+    for (auto it = roles.cbegin(); it != roles.cend(); ++it) {
+      values.insert(QString::fromUtf8(it.value()), data(index(row), it.key()));
+    }
+    result.append(values);
+  }
+  return result;
 }
 
 void AudioDeviceModel::applyAdd(const AudioDevice& device) {
@@ -119,7 +210,11 @@ void AudioDeviceModel::applyAdd(const AudioDevice& device) {
       if (roles.isEmpty()) {
         return;
       }
+      const bool renamed = devices_.at(row).display_name != device.display_name ||
+                           devices_.at(row).location != device.location ||
+                           devices_.at(row).port_description != device.port_description;
       devices_.replace(row, device);
+      if (renamed) emit dataChanged(index(0), index(rowCount() - 1), {static_cast<int>(Role::DisplayName)});
       const QModelIndex idx = index(row);
       emit dataChanged(idx, idx, roles);
       refreshDefaultDevice();
@@ -131,25 +226,12 @@ void AudioDeviceModel::applyAdd(const AudioDevice& device) {
   beginInsertRows(QModelIndex(), row, row);
   devices_.append(device);
   endInsertRows();
+  if (std::ranges::count(devices_, device.display_name, &AudioDevice::display_name) > 1)
+    emit dataChanged(index(0), index(row), {static_cast<int>(Role::DisplayName)});
   refreshDefaultDevice();
 }
 
-void AudioDeviceModel::applyChange(const AudioDevice& device) {
-  for (int row = 0; row < static_cast<int>(devices_.size()); ++row) {
-    if (devices_.at(row).id == device.id) {
-      const QList<int> roles = changedRoles(devices_.at(row), device);
-      if (roles.isEmpty()) {
-        return;
-      }
-      devices_.replace(row, device);
-      const QModelIndex idx = index(row);
-      emit dataChanged(idx, idx, roles);
-      refreshDefaultDevice();
-      return;
-    }
-  }
-  applyAdd(device);
-}
+void AudioDeviceModel::applyChange(const AudioDevice& device) { applyAdd(device); }
 
 void AudioDeviceModel::applyRemove(uint32_t device_id) {
   for (int row = 0; row < static_cast<int>(devices_.size()); ++row) {
@@ -157,6 +239,7 @@ void AudioDeviceModel::applyRemove(uint32_t device_id) {
       beginRemoveRows(QModelIndex(), row, row);
       devices_.removeAt(row);
       endRemoveRows();
+      if (!devices_.isEmpty()) emit dataChanged(index(0), index(rowCount() - 1), {static_cast<int>(Role::DisplayName)});
       refreshDefaultDevice();
       return;
     }
@@ -172,31 +255,11 @@ void AudioDeviceModel::clear() {
 
 void AudioDeviceModel::refreshDefaultDevice() {
   QVariantMap next;
-  for (const AudioDevice& dev : devices_) {
-    if (!dev.is_default) {
-      continue;
+  for (const auto& row : rows()) {
+    if (row.toMap().value("isDefault").toBool()) {
+      next = row.toMap();
+      break;
     }
-    next = QVariantMap{
-        {"deviceId", dev.id},
-        {"name", dev.name},
-        {"description", dev.description},
-        {"displayName", dev.display_name},
-        {"rawDescription", dev.raw_description},
-        {"vendorName", dev.vendor_name},
-        {"productName", dev.product_name},
-        {"portName", dev.port_name},
-        {"portDescription", dev.port_description},
-        {"formFactor", dev.form_factor},
-        {"volume", dev.volume},
-        {"muted", dev.muted},
-        {"isDefault", dev.is_default},
-        {"busType", dev.bus_type},
-        {"channelCount", dev.channel_count},
-        {"sampleRate", dev.sample_rate},
-        {"codec", dev.codec},
-        {"iconName", dev.icon_name},
-    };
-    break;
   }
 
   if (next == default_device_) {

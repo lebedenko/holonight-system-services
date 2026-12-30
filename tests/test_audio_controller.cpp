@@ -341,3 +341,30 @@ TEST(AudioController, TypedRemovalDisambiguatesCollidingIdsAndLegacyRemovalClear
   EXPECT_EQ(controller.playbackStreams()->rowCount(), 0);
   EXPECT_EQ(controller.recordingStreams()->rowCount(), 0);
 }
+
+TEST(AudioController, RoutesSeparateDirectionsAndFilterInactiveAndInternalStreams) {
+  AudioController controller(AudioController::SkipInit);
+  AudioDevice input;
+  input.type = AudioDeviceType::Source;
+  input.id = 4;
+  controller.onDeviceAdded(input);
+  AudioStream stream;
+  stream.id = 5;
+  stream.device = 4;
+  controller.onStreamAdded(stream);
+  stream.type = AudioStreamType::SourceOutput;
+  controller.onStreamAdded(stream);
+  ASSERT_EQ(controller.routes().size(), 2);
+  EXPECT_TRUE(controller.routes().last().toMap().value("different").toBool());
+  stream.corked = true;
+  controller.onStreamChanged(stream);
+  EXPECT_EQ(controller.routes().size(), 1);
+  stream.corked = false;
+  stream.internal = true;
+  controller.onStreamChanged(stream);
+  EXPECT_EQ(controller.routes().size(), 1);
+  stream.internal = false;
+  stream.device = 99;
+  controller.onStreamChanged(stream);
+  EXPECT_EQ(controller.routes().size(), 1);
+}

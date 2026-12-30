@@ -240,7 +240,7 @@ TEST(AudioDeviceModel, DefaultDevicePopulatesWhenDefaultDeviceAdded) {
   const QVariantMap default_device = model.defaultDevice();
   EXPECT_EQ(default_device.value("deviceId").toUInt(), 2U);
   EXPECT_EQ(default_device.value("name").toString(), QStringLiteral("s2"));
-  EXPECT_EQ(default_device.value("displayName").toString(), QStringLiteral("Test display name"));
+  EXPECT_EQ(default_device.value("displayName").toString(), QStringLiteral("Test display name · 2"));
   EXPECT_EQ(default_device.value("rawDescription").toString(), QStringLiteral("Test description"));
   EXPECT_TRUE(default_device.value("isDefault").toBool());
 }
@@ -278,4 +278,29 @@ TEST(AudioDeviceModel, DefaultDeviceGoesEmptyWhenDefaultDeviceRemoved) {
 
   EXPECT_EQ(default_device_changed.count(), 1);
   EXPECT_TRUE(model.defaultDevice().isEmpty());
+}
+
+TEST(AudioDeviceModel, DuplicateLocationsAndPortUpdatesReachDefaultSnapshot) {
+  AudioDeviceModel model;
+  auto first = makeSource(1, "first", 100, false, true);
+  first.display_name = "Front microphone";
+  first.location = "Front";
+  first.availability = 1;
+  model.applyAdd(first);
+  EXPECT_EQ(model.defaultDevice()["details"], "Built-in audio · Jack unavailable");
+  EXPECT_FALSE(model.defaultDevice()["selectable"].toBool());
+  auto second = first;
+  second.id = 2;
+  second.is_default = false;
+  second.location = "Rear";
+  model.applyAdd(second);
+  EXPECT_EQ(model.defaultDevice()["displayName"], "Front microphone · Front");
+  first.availability = 2;
+  model.applyChange(first);
+  EXPECT_TRUE(model.defaultDevice()["selectable"].toBool());
+  model.applyRemove(second.id);
+  EXPECT_EQ(model.defaultDevice()["displayName"], "Front microphone");
+  first.availability = 0;
+  model.applyChange(first);
+  EXPECT_TRUE(model.defaultDevice()["selectable"].toBool());
 }

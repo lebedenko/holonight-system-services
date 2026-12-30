@@ -16,6 +16,8 @@ namespace HoloNight::System {
 class AudioController : public QObject {
   Q_OBJECT
 
+  Q_PROPERTY(QVariantList cards READ cards NOTIFY cardsChanged)
+  Q_PROPERTY(QVariantList routes READ routes NOTIFY routesChanged)
   Q_PROPERTY(int volume READ volume NOTIFY volumeChanged)
   Q_PROPERTY(bool muted READ muted NOTIFY mutedChanged)
   Q_PROPERTY(bool available READ available NOTIFY availableChanged)
@@ -53,7 +55,11 @@ class AudioController : public QObject {
   [[nodiscard]] AudioStreamModel* playbackStreams() const { return playback_streams_; }
   [[nodiscard]] AudioStreamModel* recordingStreams() const { return recording_streams_; }
 
+  [[nodiscard]] QVariantList cards() const { return cards_; }
+  [[nodiscard]] QVariantList routes() const { return routes_; }
   void start();
+  Q_INVOKABLE void setRecordingVolume(uint32_t id, int percent);
+  Q_INVOKABLE void setRecordingMuted(uint32_t id, bool muted);
 
   Q_INVOKABLE void setVolume(int percent);
   Q_INVOKABLE void setDefaultOutput(uint32_t idx);
@@ -90,6 +96,9 @@ class AudioController : public QObject {
   void onStreamRemovedByType(AudioStreamType type, uint32_t idx);
 
  Q_SIGNALS:
+  void cardsChanged();
+  void routesChanged();
+  void moveFailed(AudioStreamType type, uint32_t stream, uint32_t target);
   void volumeChanged();
   void mutedChanged();
   void availableChanged();
@@ -98,6 +107,10 @@ class AudioController : public QObject {
   void inputLevelChanged(int level);
 
  private:
+  void connectModels();
+  void refreshRoutes();
+  QVariantList cards_;
+  QVariantList routes_;
   void applyDefaultDeviceState(const AudioDevice& device);
   void setHealthState(AudioHealthState value);
 

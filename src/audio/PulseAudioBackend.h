@@ -59,6 +59,10 @@ class PulseAudioBackend : public AudioBackend {
   void setStreamMuted(uint32_t idx, bool muted) override;
   void moveStreamToDevice(uint32_t stream_idx, uint32_t device_idx) override;
 
+  void moveStreamToSource(uint32_t stream, uint32_t target) override;
+  void setRecordingVolume(uint32_t stream, int percent) override;
+  void setRecordingMuted(uint32_t stream, bool muted) override;
+
  private Q_SLOTS:
   void onContextLost();
   void onReconnectSucceeded();

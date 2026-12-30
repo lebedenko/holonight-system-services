@@ -66,6 +66,15 @@ class PulseAudioSystem {
   virtual pa_operation* pa_context_move_sink_input_by_index(pa_context* c, uint32_t idx, uint32_t device_idx,
                                                             pa_context_success_cb_t cb, void* userdata) = 0;
 
+  virtual pa_operation* pa_context_get_card_info_list(pa_context* c, pa_card_info_cb_t cb, void* userdata) = 0;
+  virtual pa_operation* pa_context_get_card_info_by_index(pa_context* c, uint32_t idx, pa_card_info_cb_t cb,
+                                                          void* userdata) = 0;
+  virtual pa_operation* pa_context_move_source_output_by_index(pa_context* c, uint32_t idx, uint32_t target,
+                                                               pa_context_success_cb_t cb, void* userdata) = 0;
+  virtual pa_operation* pa_context_set_source_output_volume(pa_context* c, uint32_t idx, const pa_cvolume* volume,
+                                                            pa_context_success_cb_t cb, void* userdata) = 0;
+  virtual pa_operation* pa_context_set_source_output_mute(pa_context* c, uint32_t idx, int mute,
+                                                          pa_context_success_cb_t cb, void* userdata) = 0;
   virtual void pa_operation_cancel(pa_operation* o) = 0;
   virtual void pa_operation_unref(pa_operation* o) = 0;
   virtual pa_context_state_t pa_context_get_state(const pa_context* c) = 0;
@@ -188,6 +197,25 @@ class RealPulseAudioSystem : public PulseAudioSystem {
     return ::pa_context_move_sink_input_by_index(c, idx, device_idx, cb, userdata);
   }
 
+  pa_operation* pa_context_get_card_info_list(pa_context* c, pa_card_info_cb_t cb, void* userdata) override {
+    return ::pa_context_get_card_info_list(c, cb, userdata);
+  }
+  pa_operation* pa_context_get_card_info_by_index(pa_context* c, uint32_t idx, pa_card_info_cb_t cb,
+                                                  void* userdata) override {
+    return ::pa_context_get_card_info_by_index(c, idx, cb, userdata);
+  }
+  pa_operation* pa_context_move_source_output_by_index(pa_context* c, uint32_t idx, uint32_t target,
+                                                       pa_context_success_cb_t cb, void* userdata) override {
+    return ::pa_context_move_source_output_by_index(c, idx, target, cb, userdata);
+  }
+  pa_operation* pa_context_set_source_output_volume(pa_context* c, uint32_t idx, const pa_cvolume* volume,
+                                                    pa_context_success_cb_t cb, void* userdata) override {
+    return ::pa_context_set_source_output_volume(c, idx, volume, cb, userdata);
+  }
+  pa_operation* pa_context_set_source_output_mute(pa_context* c, uint32_t idx, int mute, pa_context_success_cb_t cb,
+                                                  void* userdata) override {
+    return ::pa_context_set_source_output_mute(c, idx, mute, cb, userdata);
+  }
   void pa_operation_cancel(pa_operation* o) override { ::pa_operation_cancel(o); }
   void pa_operation_unref(pa_operation* o) override { ::pa_operation_unref(o); }
   pa_context_state_t pa_context_get_state(const pa_context* c) override { return ::pa_context_get_state(c); }

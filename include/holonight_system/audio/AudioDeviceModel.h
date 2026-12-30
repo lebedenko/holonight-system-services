@@ -35,6 +35,17 @@ class AudioDeviceModel : public QAbstractListModel {
     SampleRate,
     Codec,
     IconName,
+    CardId,
+    Bus,
+    Connector,
+    PortType,
+    Availability,
+    MonitorOfSink,
+    StereoTest,
+    MonitorName,
+    Location,
+    Details,
+    Selectable,
   };
 
   explicit AudioDeviceModel(QObject* parent = nullptr);
@@ -45,6 +56,7 @@ class AudioDeviceModel : public QAbstractListModel {
 
   [[nodiscard]] QVariantMap defaultDevice() const { return default_device_; }
 
+  [[nodiscard]] QVariantList rows() const;
   void applyAdd(const AudioDevice& device);
   void applyChange(const AudioDevice& device);
   void applyRemove(uint32_t device_id);

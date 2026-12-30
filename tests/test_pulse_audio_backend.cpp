@@ -232,6 +232,31 @@ class FakePulseAudioSystem : public PulseAudioSystem {
     return mock_operation;
   }
 
+  pa_operation* pa_context_get_card_info_list(pa_context* c, pa_card_info_cb_t cb, void* userdata) override {
+    return mock_operation;
+  }
+  pa_operation* pa_context_get_card_info_by_index(pa_context* c, uint32_t idx, pa_card_info_cb_t cb,
+                                                  void* userdata) override {
+    return mock_operation;
+  }
+  pa_context_success_cb_t recording_move = nullptr;
+  void* recording_data = nullptr;
+  pa_operation* pa_context_move_source_output_by_index(pa_context*, uint32_t idx, uint32_t target,
+                                                       pa_context_success_cb_t cb, void* userdata) override {
+    last_move_stream_idx = idx;
+    last_move_device_idx = target;
+    recording_move = cb;
+    recording_data = userdata;
+    return mock_operation;
+  }
+  pa_operation* pa_context_set_source_output_volume(pa_context* c, uint32_t idx, const pa_cvolume* volume,
+                                                    pa_context_success_cb_t cb, void* userdata) override {
+    return mock_operation;
+  }
+  pa_operation* pa_context_set_source_output_mute(pa_context* c, uint32_t idx, int mute, pa_context_success_cb_t cb,
+                                                  void* userdata) override {
+    return mock_operation;
+  }
   void pa_operation_cancel(pa_operation*) override {
     EXPECT_GT(lock_calls, unlock_calls);
     ++cancellations;
@@ -859,10 +884,10 @@ TEST(ClassifyBusType, BluetoothBusIsBluetooth) {
   pa_proplist_free(proplist);
 }
 
-TEST(ClassifyBusType, UsbBusIsDigital) {
+TEST(ClassifyBusType, UsbBusIsUsb) {
   pa_proplist* proplist = pa_proplist_new();
   pa_proplist_sets(proplist, PA_PROP_DEVICE_BUS, "usb");
-  EXPECT_EQ(classifyBusType(proplist, QStringLiteral("usb_headset"), QString()), QStringLiteral("Digital"));
+  EXPECT_EQ(classifyBusType(proplist, QStringLiteral("usb_headset"), QString()), QStringLiteral("USB"));
   pa_proplist_free(proplist);
 }
 
@@ -1012,6 +1037,7 @@ TEST(PulseAudioBackend, HdmiSinkOverridesGenericCardIconWithDisplayIcon) {
     pa_proplist_sets(sink.proplist, PA_PROP_DEVICE_VENDOR_NAME, "NVIDIA");
     pa_proplist_sets(sink.proplist, PA_PROP_DEVICE_PRODUCT_NAME, "AD104 High Definition Audio Controller");
     pa_sink_port_info port{};
+    pa_proplist_sets(sink.proplist, "node.nick", "U32J59x");
     port.name = "hdmi-output-0";
     port.description = "HDMI / DisplayPort";
     sink.active_port = &port;
@@ -1024,7 +1050,7 @@ TEST(PulseAudioBackend, HdmiSinkOverridesGenericCardIconWithDisplayIcon) {
     const auto device = device_added_spy.first().at(0).value<AudioDevice>();
     EXPECT_EQ(device.bus_type, QStringLiteral("Digital"));
     EXPECT_EQ(device.icon_name, QStringLiteral("video-display"));
-    EXPECT_EQ(device.display_name, QStringLiteral("HDMI / DisplayPort"));
+    EXPECT_EQ(device.display_name, QStringLiteral("U32J59x"));
     EXPECT_EQ(device.raw_description, QStringLiteral("Digital Stereo (HDMI)"));
     EXPECT_EQ(device.vendor_name, QStringLiteral("NVIDIA"));
     EXPECT_EQ(device.product_name, QStringLiteral("AD104 High Definition Audio Controller"));
@@ -1162,7 +1188,7 @@ TEST(PulseAudioBackend, BluetoothCodecPrefersBluezCodecName) {
     auto dev = device_added_spy.first().at(0).value<AudioDevice>();
     EXPECT_EQ(dev.bus_type, QStringLiteral("Bluetooth"));
     EXPECT_EQ(dev.codec, QStringLiteral("AAC"));
-    EXPECT_EQ(dev.display_name, QStringLiteral("PRO X 2"));
+    EXPECT_EQ(dev.display_name, QStringLiteral("Logitech G PRO X 2"));
     EXPECT_EQ(dev.product_name, QStringLiteral("Logitech G PRO X 2"));
     EXPECT_EQ(dev.form_factor, QStringLiteral("headset"));
 
@@ -1284,7 +1310,7 @@ TEST(PulseAudioBackend, NonBluetoothDeviceCodecStaysEmpty) {
 
     ASSERT_EQ(device_added_spy.count(), 1);
     auto dev = device_added_spy.first().at(0).value<AudioDevice>();
-    EXPECT_EQ(dev.bus_type, QStringLiteral("Digital"));
+    EXPECT_EQ(dev.bus_type, QStringLiteral("USB"));
     EXPECT_TRUE(dev.codec.isEmpty());
 
     pa_proplist_free(sink.proplist);
@@ -1637,4 +1663,25 @@ TEST_F(AudioLifecycle, VolumeLookupsAreOwnedUntilCompletionOrCancellation) {
   backend.stop();
   EXPECT_EQ(mock.cancellations, 3);
   EXPECT_EQ(mock.unrefs, 6);
+}
+
+TEST(PulseAudioBackend, RecordingMoveUsesSourceOutputAndReportsRejection) {
+  FakePulseAudioSystem mock;
+  PulseAudioBackend::setPulseAudioSystem(&mock);
+  {
+    PulseAudioBackend backend;
+    backend.start();
+    mock.context_state = PA_CONTEXT_READY;
+    mock.state_cb(mock.mock_context, mock.state_userdata);
+    QSignalSpy failed(&backend, &AudioBackend::moveFailed);
+    backend.moveStreamToSource(7, 9);
+    EXPECT_EQ(mock.last_move_stream_idx, 7U);
+    EXPECT_EQ(mock.last_move_device_idx, 9U);
+    ASSERT_NE(mock.recording_move, nullptr);
+    mock.recording_move(mock.mock_context, 0, mock.recording_data);
+    QCoreApplication::processEvents();
+    ASSERT_EQ(failed.count(), 1);
+    EXPECT_EQ(failed.first().at(0).value<AudioStreamType>(), AudioStreamType::SourceOutput);
+  }
+  PulseAudioBackend::resetPulseAudioSystem();
 }
