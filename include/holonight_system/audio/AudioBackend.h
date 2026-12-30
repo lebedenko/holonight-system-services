@@ -42,7 +42,9 @@ class AudioBackend : public QObject {
   void sourceRemoved(uint32_t idx);
   void deviceChanged(AudioDevice device);
   void streamAdded(AudioStream stream);
+  // Emit exactly one removal signal. Prefer the typed form for overlapping IDs.
   void streamRemoved(uint32_t idx);
+  void streamRemovedByType(AudioStreamType type, uint32_t idx);
   void streamChanged(AudioStream stream);
   void availableChanged(bool available);
   void healthStateChanged(AudioHealthState state);

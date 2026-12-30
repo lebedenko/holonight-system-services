@@ -63,7 +63,6 @@ class PulseAudioBackend : public AudioBackend {
   void onContextLost();
   void onReconnectSucceeded();
   void attemptReconnect();
-  void retryInputLevelMonitor();
 
  private:
   void scheduleReconnect();

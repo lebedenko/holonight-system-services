@@ -48,6 +48,7 @@ void AudioController::start() {
   connect(backend_.get(), &AudioBackend::sourceRemoved, this, &AudioController::onSourceRemoved);
   connect(backend_.get(), &AudioBackend::streamAdded, this, &AudioController::onStreamAdded);
   connect(backend_.get(), &AudioBackend::streamRemoved, this, &AudioController::onStreamRemoved);
+  connect(backend_.get(), &AudioBackend::streamRemovedByType, this, &AudioController::onStreamRemovedByType);
   connect(backend_.get(), &AudioBackend::streamChanged, this, &AudioController::onStreamChanged);
   connect(backend_.get(), &AudioBackend::inputLevelChanged, this, &AudioController::applyInputLevel);
 
@@ -183,6 +184,13 @@ void AudioController::applyInputLevel(int value) {
 
 void AudioController::setAvailable(bool value) {
   if (!value) {
+    outputs_->clear();
+    inputs_->clear();
+    if (default_output_id_ != kInvalidId) {
+      default_output_id_ = kInvalidId;
+      emit defaultOutputIdChanged();
+    }
+    applyInputLevel(0);
     playback_streams_->clear();
     recording_streams_->clear();
   }
@@ -232,6 +240,11 @@ void AudioController::onStreamChanged(const AudioStream& stream) {
 void AudioController::onStreamRemoved(uint32_t idx) {
   playback_streams_->applyRemove(idx);
   recording_streams_->applyRemove(idx);
+}
+
+void AudioController::onStreamRemovedByType(AudioStreamType type, uint32_t idx) {
+  AudioStreamModel* model = type == AudioStreamType::SinkInput ? playback_streams_ : recording_streams_;
+  model->applyRemove(idx);
 }
 
 void AudioController::setHealthState(AudioHealthState value) {

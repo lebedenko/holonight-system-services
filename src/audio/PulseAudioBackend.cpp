@@ -8,8 +8,10 @@
 #include <QString>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <list>
 #include <pulse/pulseaudio.h>
 #include <tuple>
 
@@ -159,21 +161,74 @@ void PulseAudioBackend::setReconnectBackoffScheduleForTests(std::vector<int> del
 void PulseAudioBackend::resetReconnectBackoffSchedule() { s_reconnect_backoff_ms = kDefaultReconnectBackoffMs; }
 
 // ============================================================
+namespace {
+class MainloopLock {
+ public:
+  explicit MainloopLock(pa_threaded_mainloop* loop) : loop_(loop) { pulseSystem()->threaded_mainloop_lock(loop_); }
+  ~MainloopLock() { pulseSystem()->threaded_mainloop_unlock(loop_); }
+  MainloopLock(const MainloopLock&) = delete;
+  MainloopLock& operator=(const MainloopLock&) = delete;
+  MainloopLock(MainloopLock&&) = delete;
+  MainloopLock& operator=(MainloopLock&&) = delete;
+
+ private:
+  pa_threaded_mainloop* loop_;
+};
+
+template <typename Handle, auto Release>
+struct PulseDeleter {
+  void operator()(Handle* handle) const { (pulseSystem()->*Release)(handle); }
+};
+
+template <typename Handle, auto Release>
+using PulseHandle = std::unique_ptr<Handle, PulseDeleter<Handle, Release>>;
+using Operation = PulseHandle<pa_operation, &PulseAudioSystem::pa_operation_unref>;
+}  // namespace
+
 struct PulseAudioBackend::Impl {
   struct VolumeRequest {
+    Impl* owner;
     int percent;
+    Operation operation;
   };
 
+  std::list<VolumeRequest> requests;
   PulseAudioBackend* backend{nullptr};
   bool started{false};
-  bool mainloop_running{false};
-  pa_threaded_mainloop* mainloop{nullptr};
-  pa_mainloop_api* api{nullptr};
-  pa_context* context{nullptr};
+  PulseHandle<pa_threaded_mainloop, &PulseAudioSystem::threaded_mainloop_free> mainloop;
+  PulseHandle<pa_context, &PulseAudioSystem::pa_context_unref> context;
+  std::atomic<uint64_t> generation{0};
+  std::atomic<uint64_t> monitor_generation{0};
+
+  template <typename Callback>
+  void post(Callback callback) {
+    QMetaObject::invokeMethod(
+        backend,
+        [this, current = generation.load(), callback] {
+          if (generation == current) {
+            callback(backend);
+          }
+        },
+        Qt::QueuedConnection);
+  }
+
+  template <typename Callback>
+  void postMonitor(Callback callback) {
+    post([this, current = monitor_generation.load(), callback](PulseAudioBackend* self) {
+      if (monitor_generation == current) {
+        callback(self);
+      }
+    });
+  }
+
+  void finishRequest(VolumeRequest* request) {
+    requests.remove_if([request](const auto& pending) { return &pending == request; });
+  }
+
   QString default_sink_name;
   QString default_source_name;
   mutable QSet<quint64> metadata_warned_ids;
-  pa_stream* level_stream{nullptr};
+  PulseHandle<pa_stream, &PulseAudioSystem::pa_stream_unref> level_stream;
   bool level_stream_warned{false};
   bool level_monitor_requested{false};
   int level_stream_retry_count{0};
@@ -182,7 +237,8 @@ struct PulseAudioBackend::Impl {
   [[nodiscard]] AudioDevice sourceToDevice(const pa_source_info* info) const;
   void warnIfMetadataMissing(const AudioDevice& dev) const;
 
-  [[nodiscard]] bool startLevelStreamLocked();
+  void startLevelStreamLocked();
+  void scheduleMonitorRetry();
   void stopLevelStreamLocked();
   [[nodiscard]] static AudioStream sinkInputToStream(const pa_sink_input_info* info);
   [[nodiscard]] static AudioStream sourceOutputToStream(const pa_source_output_info* info);
@@ -290,9 +346,9 @@ void PulseAudioBackend::Impl::warnIfMetadataMissing(const AudioDevice& dev) cons
 }
 
 // Assumes the threaded mainloop lock is already held by the caller.
-bool PulseAudioBackend::Impl::startLevelStreamLocked() {
-  if (context == nullptr || level_stream != nullptr) {
-    return level_stream != nullptr;
+void PulseAudioBackend::Impl::startLevelStreamLocked() {
+  if (!level_monitor_requested || !context || level_stream || default_source_name.isEmpty()) {
+    return;
   }
 
   pa_sample_spec sample_spec{};
@@ -300,9 +356,12 @@ bool PulseAudioBackend::Impl::startLevelStreamLocked() {
   sample_spec.rate = 30;
   sample_spec.channels = 1;
 
-  pa_stream* stream = pulseSystem()->pa_stream_new(context, "holonight-shell-input-level", &sample_spec, nullptr);
+  ++monitor_generation;
+  level_stream.reset(pulseSystem()->pa_stream_new(context.get(), "holonight-shell-input-level", &sample_spec, nullptr));
+  auto* stream = level_stream.get();
   if (stream == nullptr) {
-    return false;
+    scheduleMonitorRetry();
+    return;
   }
 
   pulseSystem()->pa_stream_set_state_callback(stream, levelStreamStateCallback, this);
@@ -321,26 +380,24 @@ bool PulseAudioBackend::Impl::startLevelStreamLocked() {
   if (connect_result < 0) {
     pulseSystem()->pa_stream_set_state_callback(stream, nullptr, nullptr);
     pulseSystem()->pa_stream_set_read_callback(stream, nullptr, nullptr);
-    pulseSystem()->pa_stream_unref(stream);
+    level_stream.reset();
     qCWarning(lcAudioBackend) << "PulseAudioBackend: failed to connect input level monitor stream";
-    return false;
+    scheduleMonitorRetry();
+    return;
   }
-
-  level_stream = stream;
   level_stream_warned = false;
-  return true;
 }
 
 // Assumes the threaded mainloop lock is already held by the caller.
 void PulseAudioBackend::Impl::stopLevelStreamLocked() {
+  ++monitor_generation;
   if (level_stream == nullptr) {
     return;
   }
-  pulseSystem()->pa_stream_set_state_callback(level_stream, nullptr, nullptr);
-  pulseSystem()->pa_stream_set_read_callback(level_stream, nullptr, nullptr);
-  pulseSystem()->pa_stream_disconnect(level_stream);
-  pulseSystem()->pa_stream_unref(level_stream);
-  level_stream = nullptr;
+  pulseSystem()->pa_stream_set_state_callback(level_stream.get(), nullptr, nullptr);
+  pulseSystem()->pa_stream_set_read_callback(level_stream.get(), nullptr, nullptr);
+  pulseSystem()->pa_stream_disconnect(level_stream.get());
+  level_stream.reset();
 }
 
 void PulseAudioBackend::Impl::levelStreamStateCallback(pa_stream* stream, void* userdata) {
@@ -352,13 +409,12 @@ void PulseAudioBackend::Impl::levelStreamStateCallback(pa_stream* stream, void* 
   if (state != PA_STREAM_FAILED) {
     return;
   }
-  PulseAudioBackend* self = impl->backend;
-  QMetaObject::invokeMethod(self, [self] { emit self->inputLevelChanged(0); }, Qt::QueuedConnection);
+  impl->postMonitor([](auto* self) { emit self->inputLevelChanged(0); });
   if (!impl->level_stream_warned) {
     impl->level_stream_warned = true;
     qCWarning(lcAudioBackend) << "PulseAudioBackend: input level monitor stream failed";
   }
-  QMetaObject::invokeMethod(self, &PulseAudioBackend::retryInputLevelMonitor, Qt::QueuedConnection);
+  impl->scheduleMonitorRetry();
 }
 
 void PulseAudioBackend::Impl::levelStreamReadCallback(pa_stream* stream, size_t /*length*/, void* userdata) {
@@ -383,8 +439,7 @@ void PulseAudioBackend::Impl::levelStreamReadCallback(pa_stream* stream, size_t 
   const int level = std::clamp(static_cast<int>(std::abs(sample) * 100.0F), 0, 100);
   pulseSystem()->pa_stream_drop(stream);
 
-  PulseAudioBackend* self = impl->backend;
-  QMetaObject::invokeMethod(self, [self, level] { emit self->inputLevelChanged(level); }, Qt::QueuedConnection);
+  impl->postMonitor([level](auto* self) { emit self->inputLevelChanged(level); });
 }
 
 AudioStream PulseAudioBackend::Impl::sinkInputToStream(const pa_sink_input_info* info) {
@@ -436,92 +491,80 @@ void PulseAudioBackend::Impl::onContextReady() {
   // PulseAudio defines this C enum as a combinable bitmask.
   // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
   const auto subscription_flags = static_cast<pa_subscription_mask_t>(subscription_mask);
-  pa_operation* subscribe_operation =
-      pulseSystem()->pa_context_subscribe(context, subscription_flags, nullptr, nullptr);
-  if (subscribe_operation != nullptr) {
-    pulseSystem()->pa_operation_unref(subscribe_operation);
-  }
+  const Operation operation(pulseSystem()->pa_context_subscribe(context.get(), subscription_flags, nullptr, nullptr));
 
   queryServerInfo();
 
-  PulseAudioBackend* self = backend;
-  QMetaObject::invokeMethod(
-      self,
-      [self] {
-        emit self->availableChanged(true);
-        self->onReconnectSucceeded();
-      },
-      Qt::QueuedConnection);
+  post([](auto* self) {
+    const auto current = self->impl_->generation.load();
+    emit self->availableChanged(true);
+    if (self->impl_->generation == current) {
+      self->onReconnectSucceeded();
+    }
+  });
 }
 
 void PulseAudioBackend::Impl::teardownContext() {
-  if (context == nullptr) {
+  if (!context) {
     return;
   }
-  pulseSystem()->threaded_mainloop_lock(mainloop);
+  MainloopLock lock(mainloop.get());
+  ++generation;
   stopLevelStreamLocked();
-  pulseSystem()->pa_context_set_state_callback(context, nullptr, nullptr);
-  pulseSystem()->pa_context_set_subscribe_callback(context, nullptr, nullptr);
-  pulseSystem()->pa_context_disconnect(context);
-  pulseSystem()->pa_context_unref(context);
-  context = nullptr;
-  pulseSystem()->threaded_mainloop_unlock(mainloop);
+  level_stream_retry_count = 0;
+  default_sink_name.clear();
+  default_source_name.clear();
+  metadata_warned_ids.clear();
+  for (const auto& request : requests) {
+    pulseSystem()->pa_operation_cancel(request.operation.get());
+  }
+  requests.clear();
+  pulseSystem()->pa_context_set_state_callback(context.get(), nullptr, nullptr);
+  pulseSystem()->pa_context_set_subscribe_callback(context.get(), nullptr, nullptr);
+  pulseSystem()->pa_context_disconnect(context.get());
+  context.reset();
 }
 
 bool PulseAudioBackend::Impl::connectNewContext() {
-  context = pulseSystem()->pa_context_new(api, "holonight-shell");
-  if (context == nullptr) {
+  MainloopLock lock(mainloop.get());
+  ++generation;
+  context.reset(
+      pulseSystem()->pa_context_new(pulseSystem()->threaded_mainloop_get_api(mainloop.get()), "holonight-shell"));
+  if (!context) {
     qCWarning(lcAudioBackend) << "PulseAudioBackend: failed to create context";
     return false;
   }
 
-  pulseSystem()->pa_context_set_state_callback(context, contextStateCallback, this);
-  pulseSystem()->pa_context_set_subscribe_callback(context, subscribeCallback, this);
-
-  pulseSystem()->threaded_mainloop_lock(mainloop);
-  const bool connected = pulseSystem()->pa_context_connect(context, nullptr, PA_CONTEXT_NOFLAGS, nullptr) >= 0;
+  pulseSystem()->pa_context_set_state_callback(context.get(), contextStateCallback, this);
+  pulseSystem()->pa_context_set_subscribe_callback(context.get(), subscribeCallback, this);
+  const bool connected = pulseSystem()->pa_context_connect(context.get(), nullptr, PA_CONTEXT_NOFLAGS, nullptr) >= 0;
   if (!connected) {
     qCWarning(lcAudioBackend) << "PulseAudioBackend: pa_context_connect failed:"
-                              << pa_strerror(pulseSystem()->pa_context_errno(context));
+                              << pa_strerror(pulseSystem()->pa_context_errno(context.get()));
   }
-  pulseSystem()->threaded_mainloop_unlock(mainloop);
   return connected;
 }
 
 void PulseAudioBackend::Impl::queryServerInfo() {
-  pa_operation* operation = pulseSystem()->pa_context_get_server_info(context, serverInfoCallback, this);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
+  const Operation operation(pulseSystem()->pa_context_get_server_info(context.get(), serverInfoCallback, this));
 }
 
 void PulseAudioBackend::Impl::querySinks() {
-  pa_operation* operation = pulseSystem()->pa_context_get_sink_info_list(context, sinkListCallback, this);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
+  const Operation operation(pulseSystem()->pa_context_get_sink_info_list(context.get(), sinkListCallback, this));
 }
 
 void PulseAudioBackend::Impl::querySources() {
-  pa_operation* operation = pulseSystem()->pa_context_get_source_info_list(context, sourceListCallback, this);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
+  const Operation operation(pulseSystem()->pa_context_get_source_info_list(context.get(), sourceListCallback, this));
 }
 
 void PulseAudioBackend::Impl::querySinkInputs() {
-  pa_operation* operation = pulseSystem()->pa_context_get_sink_input_info_list(context, sinkInputListCallback, this);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
+  const Operation operation(
+      pulseSystem()->pa_context_get_sink_input_info_list(context.get(), sinkInputListCallback, this));
 }
 
 void PulseAudioBackend::Impl::querySourceOutputs() {
-  pa_operation* operation =
-      pulseSystem()->pa_context_get_source_output_info_list(context, sourceOutputListCallback, this);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
+  const Operation operation(
+      pulseSystem()->pa_context_get_source_output_info_list(context.get(), sourceOutputListCallback, this));
 }
 
 // ============================================================
@@ -531,60 +574,44 @@ void PulseAudioBackend::Impl::querySourceOutputs() {
 void PulseAudioBackend::Impl::handleSinkEvent(pa_context* ctx, int evt, uint32_t idx) {
   if (evt == PA_SUBSCRIPTION_EVENT_REMOVE) {
     metadata_warned_ids.remove((static_cast<quint64>(AudioDeviceType::Sink) << 32U) | idx);
-    PulseAudioBackend* self = backend;
-    QMetaObject::invokeMethod(self, [self, idx] { emit self->sinkRemoved(idx); }, Qt::QueuedConnection);
+    post([idx](auto* self) { emit self->sinkRemoved(idx); });
     return;
   }
   using SinkInfoCb = pa_sink_info_cb_t;
   SinkInfoCb callback = (evt == PA_SUBSCRIPTION_EVENT_NEW) ? sinkListCallback : sinkChangedCallback;
-  pa_operation* operation = pulseSystem()->pa_context_get_sink_info_by_index(ctx, idx, callback, this);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
+  const Operation operation(pulseSystem()->pa_context_get_sink_info_by_index(ctx, idx, callback, this));
 }
 
 void PulseAudioBackend::Impl::handleSourceEvent(pa_context* ctx, int evt, uint32_t idx) {
   if (evt == PA_SUBSCRIPTION_EVENT_REMOVE) {
     metadata_warned_ids.remove((static_cast<quint64>(AudioDeviceType::Source) << 32U) | idx);
-    PulseAudioBackend* self = backend;
-    QMetaObject::invokeMethod(self, [self, idx] { emit self->sourceRemoved(idx); }, Qt::QueuedConnection);
+    post([idx](auto* self) { emit self->sourceRemoved(idx); });
     return;
   }
   using SourceInfoCb = pa_source_info_cb_t;
   SourceInfoCb callback = (evt == PA_SUBSCRIPTION_EVENT_NEW) ? sourceListCallback : sourceChangedCallback;
-  pa_operation* operation = pulseSystem()->pa_context_get_source_info_by_index(ctx, idx, callback, this);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
+  const Operation operation(pulseSystem()->pa_context_get_source_info_by_index(ctx, idx, callback, this));
 }
 
 void PulseAudioBackend::Impl::handleSinkInputEvent(pa_context* ctx, int evt, uint32_t idx) {
   if (evt == PA_SUBSCRIPTION_EVENT_REMOVE) {
-    PulseAudioBackend* self = backend;
-    QMetaObject::invokeMethod(self, [self, idx] { emit self->streamRemoved(idx); }, Qt::QueuedConnection);
+    post([idx](auto* self) { emit self->streamRemovedByType(AudioStreamType::SinkInput, idx); });
     return;
   }
   using SinkInputInfoCb = pa_sink_input_info_cb_t;
   SinkInputInfoCb callback = (evt == PA_SUBSCRIPTION_EVENT_NEW) ? sinkInputListCallback : sinkInputChangedCallback;
-  pa_operation* operation = pulseSystem()->pa_context_get_sink_input_info(ctx, idx, callback, this);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
+  const Operation operation(pulseSystem()->pa_context_get_sink_input_info(ctx, idx, callback, this));
 }
 
 void PulseAudioBackend::Impl::handleSourceOutputEvent(pa_context* ctx, int evt, uint32_t idx) {
   if (evt == PA_SUBSCRIPTION_EVENT_REMOVE) {
-    PulseAudioBackend* self = backend;
-    QMetaObject::invokeMethod(self, [self, idx] { emit self->streamRemoved(idx); }, Qt::QueuedConnection);
+    post([idx](auto* self) { emit self->streamRemovedByType(AudioStreamType::SourceOutput, idx); });
     return;
   }
   using SourceOutputInfoCb = pa_source_output_info_cb_t;
   SourceOutputInfoCb callback =
       (evt == PA_SUBSCRIPTION_EVENT_NEW) ? sourceOutputListCallback : sourceOutputChangedCallback;
-  pa_operation* operation = pulseSystem()->pa_context_get_source_output_info(ctx, idx, callback, this);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
+  const Operation operation(pulseSystem()->pa_context_get_source_output_info(ctx, idx, callback, this));
 }
 
 // ============================================================
@@ -599,14 +626,7 @@ void PulseAudioBackend::Impl::contextStateCallback(pa_context* ctx, void* userda
       break;
     case PA_CONTEXT_FAILED:
     case PA_CONTEXT_TERMINATED: {
-      PulseAudioBackend* self = impl->backend;
-      QMetaObject::invokeMethod(
-          self,
-          [self] {
-            emit self->availableChanged(false);
-            self->onContextLost();
-          },
-          Qt::QueuedConnection);
+      impl->post([](auto* self) { self->onContextLost(); });
       break;
     }
     default:
@@ -640,7 +660,7 @@ void PulseAudioBackend::Impl::serverInfoCallback(pa_context* /*ctx*/, const pa_s
   auto* impl = static_cast<Impl*>(userdata);
   const QString new_default_source_name =
       QString::fromUtf8(info->default_source_name != nullptr ? info->default_source_name : "");
-  const bool source_changed = impl->level_stream != nullptr && new_default_source_name != impl->default_source_name;
+  const bool source_changed = new_default_source_name != impl->default_source_name;
   impl->default_sink_name = QString::fromUtf8(info->default_sink_name != nullptr ? info->default_sink_name : "");
   impl->default_source_name = new_default_source_name;
   impl->querySinks();
@@ -649,7 +669,8 @@ void PulseAudioBackend::Impl::serverInfoCallback(pa_context* /*ctx*/, const pa_s
   impl->querySourceOutputs();
   if (source_changed) {
     impl->stopLevelStreamLocked();
-    (void)impl->startLevelStreamLocked();
+    impl->level_stream_retry_count = 0;
+    impl->startLevelStreamLocked();
   }
 }
 
@@ -659,8 +680,7 @@ void PulseAudioBackend::Impl::sinkListCallback(pa_context* /*ctx*/, const pa_sin
   }
   auto* impl = static_cast<Impl*>(userdata);
   AudioDevice dev = impl->sinkToDevice(info);
-  PulseAudioBackend* self = impl->backend;
-  QMetaObject::invokeMethod(self, [self, dev] { emit self->deviceAdded(dev); }, Qt::QueuedConnection);
+  impl->post([dev](auto* self) { emit self->deviceAdded(dev); });
 }
 
 void PulseAudioBackend::Impl::sourceListCallback(pa_context* /*ctx*/, const pa_source_info* info, int eol,
@@ -674,8 +694,7 @@ void PulseAudioBackend::Impl::sourceListCallback(pa_context* /*ctx*/, const pa_s
   }
   auto* impl = static_cast<Impl*>(userdata);
   AudioDevice dev = impl->sourceToDevice(info);
-  PulseAudioBackend* self = impl->backend;
-  QMetaObject::invokeMethod(self, [self, dev] { emit self->deviceAdded(dev); }, Qt::QueuedConnection);
+  impl->post([dev](auto* self) { emit self->deviceAdded(dev); });
 }
 
 void PulseAudioBackend::Impl::sinkInputListCallback(pa_context* /*ctx*/, const pa_sink_input_info* info, int eol,
@@ -685,8 +704,7 @@ void PulseAudioBackend::Impl::sinkInputListCallback(pa_context* /*ctx*/, const p
   }
   auto* impl = static_cast<Impl*>(userdata);
   AudioStream stream = sinkInputToStream(info);
-  PulseAudioBackend* self = impl->backend;
-  QMetaObject::invokeMethod(self, [self, stream] { emit self->streamAdded(stream); }, Qt::QueuedConnection);
+  impl->post([stream](auto* self) { emit self->streamAdded(stream); });
 }
 
 void PulseAudioBackend::Impl::sourceOutputListCallback(pa_context* /*ctx*/, const pa_source_output_info* info, int eol,
@@ -696,8 +714,7 @@ void PulseAudioBackend::Impl::sourceOutputListCallback(pa_context* /*ctx*/, cons
   }
   auto* impl = static_cast<Impl*>(userdata);
   AudioStream stream = sourceOutputToStream(info);
-  PulseAudioBackend* self = impl->backend;
-  QMetaObject::invokeMethod(self, [self, stream] { emit self->streamAdded(stream); }, Qt::QueuedConnection);
+  impl->post([stream](auto* self) { emit self->streamAdded(stream); });
 }
 
 void PulseAudioBackend::Impl::sinkChangedCallback(pa_context* /*ctx*/, const pa_sink_info* info, int eol,
@@ -707,8 +724,7 @@ void PulseAudioBackend::Impl::sinkChangedCallback(pa_context* /*ctx*/, const pa_
   }
   auto* impl = static_cast<Impl*>(userdata);
   AudioDevice dev = impl->sinkToDevice(info);
-  PulseAudioBackend* self = impl->backend;
-  QMetaObject::invokeMethod(self, [self, dev] { emit self->deviceChanged(dev); }, Qt::QueuedConnection);
+  impl->post([dev](auto* self) { emit self->deviceChanged(dev); });
 }
 
 void PulseAudioBackend::Impl::sourceChangedCallback(pa_context* /*ctx*/, const pa_source_info* info, int eol,
@@ -722,8 +738,7 @@ void PulseAudioBackend::Impl::sourceChangedCallback(pa_context* /*ctx*/, const p
   }
   auto* impl = static_cast<Impl*>(userdata);
   AudioDevice dev = impl->sourceToDevice(info);
-  PulseAudioBackend* self = impl->backend;
-  QMetaObject::invokeMethod(self, [self, dev] { emit self->deviceChanged(dev); }, Qt::QueuedConnection);
+  impl->post([dev](auto* self) { emit self->deviceChanged(dev); });
 }
 
 void PulseAudioBackend::Impl::sinkInputChangedCallback(pa_context* /*ctx*/, const pa_sink_input_info* info, int eol,
@@ -733,9 +748,8 @@ void PulseAudioBackend::Impl::sinkInputChangedCallback(pa_context* /*ctx*/, cons
   }
   auto* impl = static_cast<Impl*>(userdata);
   AudioStream stream = sinkInputToStream(info);
-  PulseAudioBackend* self = impl->backend;
   // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks)
-  QMetaObject::invokeMethod(self, [self, stream] { emit self->streamChanged(stream); }, Qt::QueuedConnection);
+  impl->post([stream](auto* self) { emit self->streamChanged(stream); });
 }
 
 void PulseAudioBackend::Impl::sourceOutputChangedCallback(pa_context* /*ctx*/, const pa_source_output_info* info,
@@ -745,60 +759,50 @@ void PulseAudioBackend::Impl::sourceOutputChangedCallback(pa_context* /*ctx*/, c
   }
   auto* impl = static_cast<Impl*>(userdata);
   AudioStream stream = sourceOutputToStream(info);
-  PulseAudioBackend* self = impl->backend;
   // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks)
-  QMetaObject::invokeMethod(self, [self, stream] { emit self->streamChanged(stream); }, Qt::QueuedConnection);
+  impl->post([stream](auto* self) { emit self->streamChanged(stream); });
 }
 
 void PulseAudioBackend::Impl::setSinkVolumeCallback(pa_context* ctx, const pa_sink_info* info, int eol,
                                                     void* userdata) {
   auto* request = static_cast<VolumeRequest*>(userdata);
   if (eol != 0 || info == nullptr) {
-    delete request;
+    request->owner->finishRequest(request);
     return;
   }
   pa_cvolume volume;
   pa_cvolume_set(&volume, std::max(1U, static_cast<unsigned>(info->volume.channels)),
                  volumeFromPercent(request->percent));
-  pa_operation* operation =
-      pulseSystem()->pa_context_set_sink_volume_by_index(ctx, info->index, &volume, nullptr, nullptr);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
+  const Operation operation(
+      pulseSystem()->pa_context_set_sink_volume_by_index(ctx, info->index, &volume, nullptr, nullptr));
 }
 
 void PulseAudioBackend::Impl::setSourceVolumeCallback(pa_context* ctx, const pa_source_info* info, int eol,
                                                       void* userdata) {
   auto* request = static_cast<VolumeRequest*>(userdata);
   if (eol != 0 || info == nullptr) {
-    delete request;
+    request->owner->finishRequest(request);
     return;
   }
   pa_cvolume volume;
   pa_cvolume_set(&volume, std::max(1U, static_cast<unsigned>(info->volume.channels)),
                  volumeFromPercent(request->percent));
-  pa_operation* operation =
-      pulseSystem()->pa_context_set_source_volume_by_index(ctx, info->index, &volume, nullptr, nullptr);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
+  const Operation operation(
+      pulseSystem()->pa_context_set_source_volume_by_index(ctx, info->index, &volume, nullptr, nullptr));
 }
 
 void PulseAudioBackend::Impl::setSinkInputVolumeCallback(pa_context* ctx, const pa_sink_input_info* info, int eol,
                                                          void* userdata) {
   auto* request = static_cast<VolumeRequest*>(userdata);
   if (eol != 0 || info == nullptr) {
-    delete request;
+    request->owner->finishRequest(request);
     return;
   }
   pa_cvolume volume;
   pa_cvolume_set(&volume, std::max(1U, static_cast<unsigned>(info->volume.channels)),
                  volumeFromPercent(request->percent));
-  pa_operation* operation =
-      pulseSystem()->pa_context_set_sink_input_volume(ctx, info->index, &volume, nullptr, nullptr);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
+  const Operation operation(
+      pulseSystem()->pa_context_set_sink_input_volume(ctx, info->index, &volume, nullptr, nullptr));
 }
 
 // ============================================================
@@ -819,39 +823,24 @@ void PulseAudioBackend::start() {
     return;
   }
   impl_->started = true;
-
-  impl_->mainloop = pulseSystem()->threaded_mainloop_new();
-  impl_->api = impl_->mainloop != nullptr ? pulseSystem()->threaded_mainloop_get_api(impl_->mainloop) : nullptr;
-
-  if (impl_->mainloop == nullptr) {
-    qCWarning(lcAudioBackend) << "PulseAudioBackend: failed to create mainloop";
-    return;
-  }
-  if (impl_->api == nullptr) {
-    qCWarning(lcAudioBackend) << "PulseAudioBackend: failed to get mainloop api";
-    return;
-  }
-
-  impl_->mainloop_running = pulseSystem()->threaded_mainloop_start(impl_->mainloop) >= 0;
-  if (!impl_->mainloop_running) {
-    qCWarning(lcAudioBackend) << "PulseAudioBackend: failed to start mainloop";
-    return;
-  }
-
-  if (!impl_->connectNewContext()) {
-    onContextLost();
-  }
+  reconnect_attempt_ = 0;
+  attemptReconnect();
 }
 
 void PulseAudioBackend::onContextLost() {
-  if (reconnect_timer_->isActive()) {
+  if (!impl_->started || reconnect_timer_->isActive()) {
     return;
   }
-  if (health_state_ == AudioHealthState::Failed) {
+  impl_->teardownContext();
+  const auto generation = impl_->generation.load();
+  emit availableChanged(false);
+  if (!impl_->started || generation != impl_->generation) {
     return;
   }
   setHealthState(AudioHealthState::Reconnecting);
-  scheduleReconnect();
+  if (impl_->started && generation == impl_->generation) {
+    scheduleReconnect();
+  }
 }
 
 void PulseAudioBackend::onReconnectSucceeded() {
@@ -861,7 +850,15 @@ void PulseAudioBackend::onReconnectSucceeded() {
 }
 
 void PulseAudioBackend::attemptReconnect() {
-  impl_->teardownContext();
+  if (!impl_->mainloop) {
+    impl_->mainloop.reset(pulseSystem()->threaded_mainloop_new());
+    if (!impl_->mainloop || !pulseSystem()->threaded_mainloop_get_api(impl_->mainloop.get()) ||
+        pulseSystem()->threaded_mainloop_start(impl_->mainloop.get()) < 0) {
+      impl_->mainloop.reset();
+      onContextLost();
+      return;
+    }
+  }
   if (!impl_->connectNewContext()) {
     onContextLost();
   }
@@ -887,73 +884,53 @@ void PulseAudioBackend::setHealthState(AudioHealthState state) {
 }
 
 void PulseAudioBackend::startInputLevelMonitor() {
-  if (impl_->mainloop == nullptr) {
+  if (!impl_->mainloop) {
+    impl_->level_monitor_requested = true;
     return;
   }
-  impl_->level_monitor_requested = true;
-  pulseSystem()->threaded_mainloop_lock(impl_->mainloop);
-  const bool started = impl_->startLevelStreamLocked();
-  pulseSystem()->threaded_mainloop_unlock(impl_->mainloop);
-  if (!started) {
-    QMetaObject::invokeMethod(this, &PulseAudioBackend::retryInputLevelMonitor, Qt::QueuedConnection);
+  MainloopLock lock(impl_->mainloop.get());
+  if (!impl_->level_monitor_requested) {
+    impl_->level_monitor_requested = true;
+    impl_->startLevelStreamLocked();
   }
 }
 
 void PulseAudioBackend::stopInputLevelMonitor() {
+  if (!impl_->mainloop) {
+    impl_->level_monitor_requested = false;
+    return;
+  }
+  MainloopLock lock(impl_->mainloop.get());
   impl_->level_monitor_requested = false;
   impl_->level_stream_retry_count = 0;
-  if (impl_->mainloop == nullptr) {
-    return;
-  }
-  pulseSystem()->threaded_mainloop_lock(impl_->mainloop);
   impl_->stopLevelStreamLocked();
-  pulseSystem()->threaded_mainloop_unlock(impl_->mainloop);
-
-  PulseAudioBackend* self = this;
-  QMetaObject::invokeMethod(self, [self] { emit self->inputLevelChanged(0); }, Qt::QueuedConnection);
+  impl_->postMonitor([](auto* self) { emit self->inputLevelChanged(0); });
 }
 
-void PulseAudioBackend::retryInputLevelMonitor() {
-  constexpr int kMaximumLevelStreamRetries = 3;
-  if (!impl_->level_monitor_requested || impl_->mainloop == nullptr ||
-      impl_->level_stream_retry_count >= kMaximumLevelStreamRetries) {
-    return;
-  }
-
-  ++impl_->level_stream_retry_count;
-  pulseSystem()->threaded_mainloop_lock(impl_->mainloop);
-  impl_->stopLevelStreamLocked();
-  const bool started = impl_->startLevelStreamLocked();
-  pulseSystem()->threaded_mainloop_unlock(impl_->mainloop);
-  if (!started) {
-    QMetaObject::invokeMethod(this, &PulseAudioBackend::retryInputLevelMonitor, Qt::QueuedConnection);
-  }
+void PulseAudioBackend::Impl::scheduleMonitorRetry() {
+  post([this, current = monitor_generation.load()](auto*) {
+    MainloopLock lock(mainloop.get());
+    if (monitor_generation != current) {
+      return;
+    }
+    constexpr int kMaximumLevelStreamRetries = 3;
+    if (!level_monitor_requested || level_stream_retry_count >= kMaximumLevelStreamRetries) {
+      return;
+    }
+    ++level_stream_retry_count;
+    stopLevelStreamLocked();
+    startLevelStreamLocked();
+  });
 }
 
 void PulseAudioBackend::stop() {
   reconnect_timer_->stop();
+  impl_->teardownContext();
   impl_->level_monitor_requested = false;
-  impl_->level_stream_retry_count = 0;
-  if (impl_->mainloop == nullptr) {
-    return;
+  if (impl_->mainloop) {
+    pulseSystem()->threaded_mainloop_stop(impl_->mainloop.get());
   }
-  if (impl_->context != nullptr) {
-    pulseSystem()->threaded_mainloop_lock(impl_->mainloop);
-    impl_->stopLevelStreamLocked();
-    pulseSystem()->pa_context_set_state_callback(impl_->context, nullptr, nullptr);
-    pulseSystem()->pa_context_set_subscribe_callback(impl_->context, nullptr, nullptr);
-    pulseSystem()->pa_context_disconnect(impl_->context);
-    pulseSystem()->pa_context_unref(impl_->context);
-    pulseSystem()->threaded_mainloop_unlock(impl_->mainloop);
-  }
-  if (impl_->mainloop_running) {
-    pulseSystem()->threaded_mainloop_stop(impl_->mainloop);
-  }
-  pulseSystem()->threaded_mainloop_free(impl_->mainloop);
-  impl_->mainloop = nullptr;
-  impl_->api = nullptr;
-  impl_->context = nullptr;
-  impl_->mainloop_running = false;
+  impl_->mainloop.reset();
   impl_->started = false;
 }
 
@@ -961,60 +938,44 @@ void PulseAudioBackend::setDeviceVolume(uint32_t idx, int percent) {
   if (impl_->context == nullptr || impl_->mainloop == nullptr) {
     return;
   }
-  pulseSystem()->threaded_mainloop_lock(impl_->mainloop);
-  auto request = std::make_unique<Impl::VolumeRequest>(Impl::VolumeRequest{percent});
-  auto* request_data = request.release();
-  pa_operation* operation =
-      pulseSystem()->pa_context_get_sink_info_by_index(impl_->context, idx, Impl::setSinkVolumeCallback, request_data);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  } else {
-    delete request_data;
+  MainloopLock lock(impl_->mainloop.get());
+  auto& request = impl_->requests.emplace_back(impl_.get(), percent, Operation{});
+  request.operation.reset(pulseSystem()->pa_context_get_sink_info_by_index(impl_->context.get(), idx,
+                                                                           Impl::setSinkVolumeCallback, &request));
+  if (!request.operation) {
+    impl_->requests.pop_back();
   }
-  pulseSystem()->threaded_mainloop_unlock(impl_->mainloop);
 }
 
 void PulseAudioBackend::setDeviceMuted(uint32_t idx, bool muted) {
   if (impl_->context == nullptr || impl_->mainloop == nullptr) {
     return;
   }
-  pulseSystem()->threaded_mainloop_lock(impl_->mainloop);
-  pa_operation* operation =
-      pulseSystem()->pa_context_set_sink_mute_by_index(impl_->context, idx, muted ? 1 : 0, nullptr, nullptr);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
-  pulseSystem()->threaded_mainloop_unlock(impl_->mainloop);
+  MainloopLock lock(impl_->mainloop.get());
+  const Operation operation(
+      pulseSystem()->pa_context_set_sink_mute_by_index(impl_->context.get(), idx, muted ? 1 : 0, nullptr, nullptr));
 }
 
 void PulseAudioBackend::setSourceVolume(uint32_t idx, int percent) {
   if (impl_->context == nullptr || impl_->mainloop == nullptr) {
     return;
   }
-  pulseSystem()->threaded_mainloop_lock(impl_->mainloop);
-  auto request = std::make_unique<Impl::VolumeRequest>(Impl::VolumeRequest{percent});
-  auto* request_data = request.release();
-  pa_operation* operation = pulseSystem()->pa_context_get_source_info_by_index(
-      impl_->context, idx, Impl::setSourceVolumeCallback, request_data);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  } else {
-    delete request_data;
+  MainloopLock lock(impl_->mainloop.get());
+  auto& request = impl_->requests.emplace_back(impl_.get(), percent, Operation{});
+  request.operation.reset(pulseSystem()->pa_context_get_source_info_by_index(impl_->context.get(), idx,
+                                                                             Impl::setSourceVolumeCallback, &request));
+  if (!request.operation) {
+    impl_->requests.pop_back();
   }
-  pulseSystem()->threaded_mainloop_unlock(impl_->mainloop);
 }
 
 void PulseAudioBackend::setSourceMuted(uint32_t idx, bool muted) {
   if (impl_->context == nullptr || impl_->mainloop == nullptr) {
     return;
   }
-  pulseSystem()->threaded_mainloop_lock(impl_->mainloop);
-  pa_operation* operation =
-      pulseSystem()->pa_context_set_source_mute_by_index(impl_->context, idx, muted ? 1 : 0, nullptr, nullptr);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
-  pulseSystem()->threaded_mainloop_unlock(impl_->mainloop);
+  MainloopLock lock(impl_->mainloop.get());
+  const Operation operation(
+      pulseSystem()->pa_context_set_source_mute_by_index(impl_->context.get(), idx, muted ? 1 : 0, nullptr, nullptr));
 }
 
 void PulseAudioBackend::setDefaultOutput(uint32_t idx) {
@@ -1022,13 +983,9 @@ void PulseAudioBackend::setDefaultOutput(uint32_t idx) {
     return;
   }
   const QString name = QString::number(idx);
-  pulseSystem()->threaded_mainloop_lock(impl_->mainloop);
-  pa_operation* operation =
-      pulseSystem()->pa_context_set_default_sink(impl_->context, name.toUtf8().constData(), nullptr, nullptr);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
-  pulseSystem()->threaded_mainloop_unlock(impl_->mainloop);
+  MainloopLock lock(impl_->mainloop.get());
+  const Operation operation(
+      pulseSystem()->pa_context_set_default_sink(impl_->context.get(), name.toUtf8().constData(), nullptr, nullptr));
 }
 
 void PulseAudioBackend::setDefaultInput(uint32_t idx) {
@@ -1036,82 +993,58 @@ void PulseAudioBackend::setDefaultInput(uint32_t idx) {
     return;
   }
   const QString name = QString::number(idx);
-  pulseSystem()->threaded_mainloop_lock(impl_->mainloop);
-  pa_operation* operation =
-      pulseSystem()->pa_context_set_default_source(impl_->context, name.toUtf8().constData(), nullptr, nullptr);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
-  pulseSystem()->threaded_mainloop_unlock(impl_->mainloop);
+  MainloopLock lock(impl_->mainloop.get());
+  const Operation operation(
+      pulseSystem()->pa_context_set_default_source(impl_->context.get(), name.toUtf8().constData(), nullptr, nullptr));
 }
 
 void PulseAudioBackend::setDefaultOutputByName(const QString& name) {
   if (impl_->context == nullptr || impl_->mainloop == nullptr) {
     return;
   }
-  pulseSystem()->threaded_mainloop_lock(impl_->mainloop);
-  pa_operation* operation =
-      pulseSystem()->pa_context_set_default_sink(impl_->context, name.toUtf8().constData(), nullptr, nullptr);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
-  pulseSystem()->threaded_mainloop_unlock(impl_->mainloop);
+  MainloopLock lock(impl_->mainloop.get());
+  const Operation operation(
+      pulseSystem()->pa_context_set_default_sink(impl_->context.get(), name.toUtf8().constData(), nullptr, nullptr));
 }
 
 void PulseAudioBackend::setDefaultInputByName(const QString& name) {
   if (impl_->context == nullptr || impl_->mainloop == nullptr) {
     return;
   }
-  pulseSystem()->threaded_mainloop_lock(impl_->mainloop);
-  pa_operation* operation =
-      pulseSystem()->pa_context_set_default_source(impl_->context, name.toUtf8().constData(), nullptr, nullptr);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
-  pulseSystem()->threaded_mainloop_unlock(impl_->mainloop);
+  MainloopLock lock(impl_->mainloop.get());
+  const Operation operation(
+      pulseSystem()->pa_context_set_default_source(impl_->context.get(), name.toUtf8().constData(), nullptr, nullptr));
 }
 
 void PulseAudioBackend::setStreamVolume(uint32_t idx, int percent) {
   if (impl_->context == nullptr || impl_->mainloop == nullptr) {
     return;
   }
-  pulseSystem()->threaded_mainloop_lock(impl_->mainloop);
-  auto request = std::make_unique<Impl::VolumeRequest>(Impl::VolumeRequest{percent});
-  auto* request_data = request.release();
-  pa_operation* operation = pulseSystem()->pa_context_get_sink_input_info(
-      impl_->context, idx, Impl::setSinkInputVolumeCallback, request_data);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  } else {
-    delete request_data;
+  MainloopLock lock(impl_->mainloop.get());
+  auto& request = impl_->requests.emplace_back(impl_.get(), percent, Operation{});
+  request.operation.reset(pulseSystem()->pa_context_get_sink_input_info(impl_->context.get(), idx,
+                                                                        Impl::setSinkInputVolumeCallback, &request));
+  if (!request.operation) {
+    impl_->requests.pop_back();
   }
-  pulseSystem()->threaded_mainloop_unlock(impl_->mainloop);
 }
 
 void PulseAudioBackend::setStreamMuted(uint32_t idx, bool muted) {
   if (impl_->context == nullptr || impl_->mainloop == nullptr) {
     return;
   }
-  pulseSystem()->threaded_mainloop_lock(impl_->mainloop);
-  pa_operation* operation =
-      pulseSystem()->pa_context_set_sink_input_mute(impl_->context, idx, muted ? 1 : 0, nullptr, nullptr);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
-  pulseSystem()->threaded_mainloop_unlock(impl_->mainloop);
+  MainloopLock lock(impl_->mainloop.get());
+  const Operation operation(
+      pulseSystem()->pa_context_set_sink_input_mute(impl_->context.get(), idx, muted ? 1 : 0, nullptr, nullptr));
 }
 
 void PulseAudioBackend::moveStreamToDevice(uint32_t stream_idx, uint32_t device_idx) {
   if (impl_->context == nullptr || impl_->mainloop == nullptr) {
     return;
   }
-  pulseSystem()->threaded_mainloop_lock(impl_->mainloop);
-  pa_operation* operation =
-      pulseSystem()->pa_context_move_sink_input_by_index(impl_->context, stream_idx, device_idx, nullptr, nullptr);
-  if (operation != nullptr) {
-    pulseSystem()->pa_operation_unref(operation);
-  }
-  pulseSystem()->threaded_mainloop_unlock(impl_->mainloop);
+  MainloopLock lock(impl_->mainloop.get());
+  const Operation operation(pulseSystem()->pa_context_move_sink_input_by_index(impl_->context.get(), stream_idx,
+                                                                               device_idx, nullptr, nullptr));
 }
 
 }  // namespace HoloNight::System

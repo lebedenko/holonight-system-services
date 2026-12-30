@@ -34,6 +34,17 @@ target_link_libraries(my_application PRIVATE HoloNightSystem::Storage)
 Storage requires Qt Core/DBus only. Request both `Audio Storage` to use both components. Existing package
 consumers without `COMPONENTS` continue to load Audio and its libpulse dependency.
 
+## Audio contract
+
+On disconnect, the controller clears devices and streams, invalidates the default output ID and resets the
+input level. Monitoring requests survive reconnects. PulseAudio resumes monitoring when the new context
+reports its default source.
+
+Backends must emit exactly one removal signal per stream. PulseAudio emits
+`AudioBackend::streamRemovedByType(AudioStreamType type, uint32_t idx)` because playback and recording IDs
+can overlap. Listeners using `streamRemoved(uint32_t)` must migrate to receive PulseAudio removals. The
+controller still accepts the legacy signal from other backends and removes that ID from both models.
+
 ## Storage contract
 
 Include `StorageController.h` and create an application-owned `HoloNight::System::StorageController`.

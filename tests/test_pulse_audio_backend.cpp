@@ -27,6 +27,10 @@ class FakePulseAudioSystem : public PulseAudioSystem {
   pa_context_state_t context_state = PA_CONTEXT_UNCONNECTED;
   pa_context* context_to_return = mock_context;
   int connect_result = 0;
+  int start_result = 0;
+  bool reject_lookup = false;
+  int cancellations = 0;
+  int unrefs = 0;
 
   // Track function calls
   int start_calls = 0;
@@ -64,7 +68,7 @@ class FakePulseAudioSystem : public PulseAudioSystem {
   pa_mainloop_api* threaded_mainloop_get_api(pa_threaded_mainloop*) override { return mock_api; }
   int threaded_mainloop_start(pa_threaded_mainloop*) override {
     start_calls++;
-    return 0;
+    return start_result;
   }
   void threaded_mainloop_stop(pa_threaded_mainloop*) override { stop_calls++; }
   void threaded_mainloop_free(pa_threaded_mainloop*) override {}
@@ -148,19 +152,19 @@ class FakePulseAudioSystem : public PulseAudioSystem {
                                                   void* userdata) override {
     sink_by_idx_cb = cb;
     sink_by_idx_userdata = userdata;
-    return mock_operation;
+    return reject_lookup ? nullptr : mock_operation;
   }
   pa_operation* pa_context_get_source_info_by_index(pa_context*, uint32_t idx, pa_source_info_cb_t cb,
                                                     void* userdata) override {
     source_by_idx_cb = cb;
     source_by_idx_userdata = userdata;
-    return mock_operation;
+    return reject_lookup ? nullptr : mock_operation;
   }
   pa_operation* pa_context_get_sink_input_info(pa_context*, uint32_t idx, pa_sink_input_info_cb_t cb,
                                                void* userdata) override {
     sink_input_by_idx_cb = cb;
     sink_input_by_idx_userdata = userdata;
-    return mock_operation;
+    return reject_lookup ? nullptr : mock_operation;
   }
   pa_operation* pa_context_get_source_output_info(pa_context*, uint32_t idx, pa_source_output_info_cb_t cb,
                                                   void* userdata) override {
@@ -228,7 +232,14 @@ class FakePulseAudioSystem : public PulseAudioSystem {
     return mock_operation;
   }
 
-  void pa_operation_unref(pa_operation*) override {}
+  void pa_operation_cancel(pa_operation*) override {
+    EXPECT_GT(lock_calls, unlock_calls);
+    ++cancellations;
+    sink_by_idx_cb = nullptr;
+    source_by_idx_cb = nullptr;
+    sink_input_by_idx_cb = nullptr;
+  }
+  void pa_operation_unref(pa_operation*) override { ++unrefs; }
   pa_context_state_t pa_context_get_state(const pa_context*) override { return context_state; }
   int pa_context_errno(const pa_context*) override { return 0; }
 
@@ -1484,4 +1495,146 @@ TEST(PulseAudioBackend, DefaultSourceChangeWhileMonitoringReconnectsStream) {
   }
 
   PulseAudioBackend::resetPulseAudioSystem();
+}
+
+namespace {
+class AudioLifecycle : public testing::Test {
+ protected:
+  FakePulseAudioSystem mock;
+  PulseAudioBackend backend;
+  void SetUp() override {
+    PulseAudioBackend::setPulseAudioSystem(&mock);
+    PulseAudioBackend::setReconnectBackoffScheduleForTests({1});
+  }
+  void TearDown() override {
+    backend.stop();
+    EXPECT_EQ(mock.lock_calls, mock.unlock_calls);
+    PulseAudioBackend::resetReconnectBackoffSchedule();
+    PulseAudioBackend::resetPulseAudioSystem();
+  }
+};
+}  // namespace
+
+TEST_F(AudioLifecycle, QueuedEventsExpireOnStopAndRestart) {
+  QSignalSpy available(&backend, &AudioBackend::availableChanged);
+  QSignalSpy devices(&backend, &AudioBackend::deviceAdded);
+  QSignalSpy streams(&backend, &AudioBackend::streamAdded);
+  QSignalSpy levels(&backend, &AudioBackend::inputLevelChanged);
+  bringToReadyWithDefaultSource(backend, mock, "mic");
+  backend.startInputLevelMonitor();
+  pa_sink_info sink{};
+  sink.name = "old";
+  sink.proplist = pa_proplist_new();
+  const auto cleanup = qScopeGuard([&] { pa_proplist_free(sink.proplist); });
+  pa_cvolume_set(&sink.volume, 1, PA_VOLUME_NORM);
+  mock.sink_cb(mock.mock_context, &sink, 0, mock.sink_userdata);
+  pa_sink_input_info stream{};
+  stream.proplist = sink.proplist;
+  pa_cvolume_set(&stream.volume, 1, PA_VOLUME_NORM);
+  mock.sink_input_cb(mock.mock_context, &stream, 0, mock.sink_input_userdata);
+  const float sample = 0.5F;
+  mock.stream_peek_data = &sample;
+  mock.stream_peek_bytes = sizeof(sample);
+  mock.stream_read_cb(mock.mock_stream, sizeof(sample), mock.stream_read_userdata);
+  mock.context_state = PA_CONTEXT_FAILED;
+  mock.state_cb(mock.mock_context, mock.state_userdata);
+  backend.stop();
+  backend.start();
+  QCoreApplication::processEvents();
+  EXPECT_EQ(available.count(), 0);
+  EXPECT_EQ(devices.count(), 0);
+  EXPECT_EQ(streams.count(), 0);
+  EXPECT_EQ(levels.count(), 0);
+  EXPECT_EQ(mock.connect_calls, 2);
+}
+
+TEST_F(AudioLifecycle, MonitorRecoversOnceWithSameSourceAndFreshRetryBudget) {
+  backend.startInputLevelMonitor();
+  mock.stream_connect_record_result = -1;
+  bringToReadyWithDefaultSource(backend, mock, "mic");
+  for (int i = 0; i < 5; ++i) {
+    QCoreApplication::processEvents();
+  }
+  EXPECT_EQ(mock.stream_new_calls, 4);
+  mock.context_state = PA_CONTEXT_FAILED;
+  mock.state_cb(mock.mock_context, mock.state_userdata);
+  QTRY_COMPARE_WITH_TIMEOUT(mock.connect_calls, 2, 1000);
+  EXPECT_EQ(mock.stream_new_calls, 4);
+  bringToReadyWithDefaultSource(backend, mock, "mic");
+  bringToReadyWithDefaultSource(backend, mock, "mic");
+  EXPECT_EQ(mock.stream_new_calls, 5);
+  mock.stream_connect_record_result = 0;
+  QCoreApplication::processEvents();
+  EXPECT_EQ(mock.stream_new_calls, 6);
+  backend.stopInputLevelMonitor();
+  mock.context_state = PA_CONTEXT_FAILED;
+  mock.state_cb(mock.mock_context, mock.state_userdata);
+  QTRY_COMPARE_WITH_TIMEOUT(mock.connect_calls, 3, 1000);
+  bringToReadyWithDefaultSource(backend, mock, "mic");
+  EXPECT_EQ(mock.stream_new_calls, 6);
+}
+
+TEST_F(AudioLifecycle, ReplacedMonitorDiscardsOldSamplesAndRetries) {
+  bringToReadyWithDefaultSource(backend, mock, "mic");
+  backend.startInputLevelMonitor();
+  QSignalSpy levels(&backend, &AudioBackend::inputLevelChanged);
+  const float sample = 0.5F;
+  mock.stream_peek_data = &sample;
+  mock.stream_peek_bytes = sizeof(sample);
+  mock.stream_read_cb(mock.mock_stream, sizeof(sample), mock.stream_read_userdata);
+  mock.stream_state = PA_STREAM_FAILED;
+  mock.stream_state_cb(mock.mock_stream, mock.stream_state_userdata);
+  backend.stopInputLevelMonitor();
+  backend.startInputLevelMonitor();
+  QCoreApplication::processEvents();
+  EXPECT_EQ(mock.stream_new_calls, 2);
+  EXPECT_EQ(levels.count(), 0);
+}
+
+TEST_F(AudioLifecycle, FailedMainloopStartupCanRetry) {
+  mock.start_result = -1;
+  backend.start();
+  mock.start_result = 0;
+  QTRY_COMPARE_WITH_TIMEOUT(mock.connect_calls, 1, 1000);
+  EXPECT_EQ(mock.start_calls, 2);
+  EXPECT_EQ(mock.stop_calls, 0);
+}
+
+TEST_F(AudioLifecycle, PulseEmitsOnlyTypedRemovals) {
+  backend.start();
+  QSignalSpy legacy(&backend, &AudioBackend::streamRemoved);
+  QSignalSpy typed(&backend, &AudioBackend::streamRemovedByType);
+  for (auto facility : {PA_SUBSCRIPTION_EVENT_SINK_INPUT, PA_SUBSCRIPTION_EVENT_SOURCE_OUTPUT}) {
+    mock.subscribe_cb(mock.mock_context,
+                      static_cast<pa_subscription_event_type_t>(facility | PA_SUBSCRIPTION_EVENT_REMOVE), 7,
+                      mock.subscribe_userdata);
+  }
+  QCoreApplication::processEvents();
+  EXPECT_EQ(legacy.count(), 0);
+  ASSERT_EQ(typed.count(), 2);
+  EXPECT_EQ(typed.at(0).at(0).value<AudioStreamType>(), AudioStreamType::SinkInput);
+  EXPECT_EQ(typed.at(1).at(0).value<AudioStreamType>(), AudioStreamType::SourceOutput);
+}
+
+TEST_F(AudioLifecycle, VolumeLookupsAreOwnedUntilCompletionOrCancellation) {
+  backend.start();
+  const auto submit = [&] {
+    backend.setDeviceVolume(1, 20);
+    backend.setSourceVolume(2, 30);
+    backend.setStreamVolume(3, 40);
+  };
+  mock.reject_lookup = true;
+  submit();
+  EXPECT_EQ(mock.unrefs, 0);
+  mock.reject_lookup = false;
+  submit();
+  EXPECT_EQ(mock.unrefs, 0);
+  mock.sink_by_idx_cb(mock.mock_context, nullptr, 1, mock.sink_by_idx_userdata);
+  mock.source_by_idx_cb(mock.mock_context, nullptr, 1, mock.source_by_idx_userdata);
+  mock.sink_input_by_idx_cb(mock.mock_context, nullptr, 1, mock.sink_input_by_idx_userdata);
+  EXPECT_EQ(mock.unrefs, 3);
+  submit();
+  backend.stop();
+  EXPECT_EQ(mock.cancellations, 3);
+  EXPECT_EQ(mock.unrefs, 6);
 }

@@ -87,6 +87,7 @@ class AudioController : public QObject {
   void onStreamAdded(const AudioStream& stream);
   void onStreamChanged(const AudioStream& stream);
   void onStreamRemoved(uint32_t idx);
+  void onStreamRemovedByType(AudioStreamType type, uint32_t idx);
 
  Q_SIGNALS:
   void volumeChanged();

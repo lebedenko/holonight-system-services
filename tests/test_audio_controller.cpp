@@ -302,7 +302,42 @@ TEST(AudioController, DisconnectionClearsPlaybackAndRecordingEvenWhenAlreadyUnav
   stream.id = 2;
   stream.type = AudioStreamType::SourceOutput;
   controller.onStreamAdded(stream);
+  controller.onDeviceAdded(makeDevice(1, AudioDeviceType::Sink, 50, false, true));
+  controller.onDeviceAdded(makeDevice(1, AudioDeviceType::Source));
+  controller.startInputLevelMonitoring();
+  controller.applyInputLevel(60);
   controller.setAvailable(false);
+  EXPECT_EQ(controller.outputs()->rowCount(), 0);
+  EXPECT_EQ(controller.inputs()->rowCount(), 0);
+  EXPECT_EQ(controller.defaultOutputId(), UINT32_MAX);
+  EXPECT_EQ(controller.inputLevel(), 0);
+  EXPECT_EQ(controller.inputLevelMonitoringUsers(), 1);
+  EXPECT_EQ(controller.playbackStreams()->rowCount(), 0);
+  EXPECT_EQ(controller.recordingStreams()->rowCount(), 0);
+}
+
+TEST(AudioController, TypedRemovalDisambiguatesCollidingIdsAndLegacyRemovalClearsBoth) {
+  BackendCalls calls;
+  auto backend = std::make_unique<FakeAudioBackend>(&calls);
+  auto* sender = backend.get();
+  AudioController controller(std::move(backend));
+  controller.start();
+  AudioStream stream;
+  stream.id = 7;
+  emit sender->streamAdded(stream);
+  stream.type = AudioStreamType::SourceOutput;
+  emit sender->streamAdded(stream);
+  emit sender->streamRemovedByType(AudioStreamType::SinkInput, 7);
+  EXPECT_EQ(controller.playbackStreams()->rowCount(), 0);
+  EXPECT_EQ(controller.recordingStreams()->rowCount(), 1);
+  stream.type = AudioStreamType::SinkInput;
+  emit sender->streamAdded(stream);
+  emit sender->streamRemovedByType(AudioStreamType::SourceOutput, 7);
+  EXPECT_EQ(controller.playbackStreams()->rowCount(), 1);
+  EXPECT_EQ(controller.recordingStreams()->rowCount(), 0);
+  stream.type = AudioStreamType::SourceOutput;
+  emit sender->streamAdded(stream);
+  emit sender->streamRemoved(7);
   EXPECT_EQ(controller.playbackStreams()->rowCount(), 0);
   EXPECT_EQ(controller.recordingStreams()->rowCount(), 0);
 }
