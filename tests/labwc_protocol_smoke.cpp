@@ -30,6 +30,7 @@ bool validateOperations(LabwcBackend& backend, const CompositorWindow& target, i
   }
   return true;
 }
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)  // One transition per protocol stage.
 void advanceProtocol(const CompositorSnapshot& snapshot, LabwcBackend& backend, QRasterWindow& window, int version,
                      QString& identifier, int& stage, const std::function<void(WindowCommand)>& request) {
   const auto* target = findWindow(snapshot, window.title());
@@ -39,19 +40,19 @@ void advanceProtocol(const CompositorSnapshot& snapshot, LabwcBackend& backend, 
         snapshot.capabilities.window_workspace_membership != expected) {
       return;
     }
-    if (expected && target && !target->workspace_id) {
+    if (expected && (target != nullptr) && !target->workspace_id) {
       return;
     }
-    if (target && qEnvironmentVariableIsSet("HOLONIGHT_EXPECT_CAPTURE") &&
+    if ((target != nullptr) && qEnvironmentVariableIsSet("HOLONIGHT_EXPECT_CAPTURE") &&
         !target->foreign_toplevel_identifier.value_or(QString{}).isEmpty() !=
             (version > 1 && qEnvironmentVariableIntValue("HOLONIGHT_EXPECT_CAPTURE") == 1)) {
       QCoreApplication::exit(8);
       return;
     }
     for (const auto& workspace : snapshot.workspaces) {
-      const bool occupied = target && target->workspace_id == workspace.id;
+      const bool occupied = (target != nullptr) && target->workspace_id == workspace.id;
       if (workspace.occupied != (expected ? std::optional(occupied) : std::nullopt) ||
-          snapshot.capabilities.occupancy || (!expected && target && target->workspace_id)) {
+          snapshot.capabilities.occupancy || (!expected && (target != nullptr) && target->workspace_id)) {
         QCoreApplication::exit(7);
         return;
       }
@@ -62,13 +63,15 @@ void advanceProtocol(const CompositorSnapshot& snapshot, LabwcBackend& backend, 
   const auto inactive = std::ranges::find(workspaces, false, &CompositorWorkspace::active);
   const auto move = [&](bool back) {
     if (active == workspaces.end() || inactive == workspaces.end() ||
-        !backend.requestWorkspaceMove(identifier, back ? inactive->id : active->id, back ? active->id : inactive->id)) {
+        backend.requestWorkspaceMove(identifier, back ? inactive->id : active->id, back ? active->id : inactive->id) ==
+            0) {
       QCoreApplication::exit(11);
     }
   };
   if (stage == 0 && (target != nullptr)) {
     if (qEnvironmentVariableIsSet("HOLONIGHT_EXPECT_MOVES") &&
-        backend.workspaceMovesAvailable() != (version >= 3 && qEnvironmentVariableIntValue("HOLONIGHT_EXPECT_MOVES"))) {
+        backend.workspaceMovesAvailable() !=
+            (version >= 3 && (qEnvironmentVariableIntValue("HOLONIGHT_EXPECT_MOVES") != 0))) {
       QCoreApplication::exit(10);
       return;
     }
@@ -93,11 +96,11 @@ void advanceProtocol(const CompositorSnapshot& snapshot, LabwcBackend& backend, 
       stage = 4;
       request(WindowCommand::Unmaximize);
     }
-  } else if (stage == 8 && target && target->maximized && inactive != workspaces.end() &&
+  } else if (stage == 8 && (target != nullptr) && target->maximized && inactive != workspaces.end() &&
              target->workspace_id == inactive->id) {
     stage = 9;
     move(true);
-  } else if (stage == 9 && target && target->maximized && active != workspaces.end() &&
+  } else if (stage == 9 && (target != nullptr) && target->maximized && active != workspaces.end() &&
              target->workspace_id == active->id) {
     stage = 4;
     request(WindowCommand::Unmaximize);
@@ -117,7 +120,7 @@ void advanceProtocol(const CompositorSnapshot& snapshot, LabwcBackend& backend, 
       stage = 6;
       request(WindowCommand::Unfullscreen);
     }
-  } else if (stage == 10 && target && target->fullscreen && inactive != workspaces.end() &&
+  } else if (stage == 10 && (target != nullptr) && target->fullscreen && inactive != workspaces.end() &&
              target->workspace_id == inactive->id) {
     stage = 6;
     request(WindowCommand::Unfullscreen);
@@ -130,7 +133,7 @@ void advanceProtocol(const CompositorSnapshot& snapshot, LabwcBackend& backend, 
       return;
     }
     if (backend.workspaceMovesAvailable() && active != workspaces.end() && inactive != workspaces.end() &&
-        backend.requestWorkspaceMove(identifier, inactive->id, active->id)) {
+        (backend.requestWorkspaceMove(identifier, inactive->id, active->id) != 0U)) {
       QCoreApplication::exit(12);
       return;
     }
@@ -141,6 +144,7 @@ void advanceProtocol(const CompositorSnapshot& snapshot, LabwcBackend& backend, 
 }
 }  // namespace
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)  // Keep the asynchronous test fixture in one scope.
 int main(int argc, char* argv[]) {
   QGuiApplication app(argc, argv);
   QGuiApplication::setQuitOnLastWindowClosed(false);
@@ -150,7 +154,8 @@ int main(int argc, char* argv[]) {
   }
   LabwcBackend backend(nullptr, std::min(version, 3), version);
   auto* mover = qobject_cast<WorkspaceWindowMover*>(&backend);
-  if (!mover || mover->workspaceMovesAvailable() || mover->requestWorkspaceMove("missing", "a", "b")) {
+  if ((mover == nullptr) || mover->workspaceMovesAvailable() ||
+      (mover->requestWorkspaceMove("missing", "a", "b") != 0U)) {
     return 9;
   }
   QRasterWindow window;
@@ -164,7 +169,7 @@ int main(int argc, char* argv[]) {
     }
   };
   auto* provider = qobject_cast<WorkspaceLayoutProvider*>(&backend);
-  if (!provider || !provider->workspaceLayout().outputs.isEmpty()) {
+  if ((provider == nullptr) || !provider->workspaceLayout().outputs.isEmpty()) {
     return 13;
   }
   const bool spatial = version >= 4 && qEnvironmentVariableIntValue("HOLONIGHT_EXPECT_MEMBERSHIP") == 1;

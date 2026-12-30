@@ -160,8 +160,10 @@ TEST(LabwcWindows, AssignmentChangesOnlyOnDone) {
 TEST(LabwcWindows, ReconcileIndependentWorkspaceAndHandleBatches) {
   CompositorSnapshot snapshot;
   snapshot.workspaces = {{.id = "a"}, {.id = "b"}};
-  snapshot.windows = {{.id = "1", .title = "same", .app_id = "app", .minimized = true},
-                      {.id = "2", .title = "same", .app_id = "app"}};
+  snapshot.windows = {
+      {.id = "1", .title = "same", .app_id = "app", .minimized = true},
+      {.id = "2", .title = "same", .app_id = "app"},
+  };
   QHash<QString, QString> ids{{"1", "a"}};
   projectLabwcMembership(snapshot, ids, true);
   EXPECT_FALSE(snapshot.workspaces[1].occupied.has_value());
