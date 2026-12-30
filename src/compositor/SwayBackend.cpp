@@ -295,10 +295,7 @@ bool SwayBackend::beginWindowActivation(quint64 container_id) {
   phase_ = RequestPhase::WindowActivation;
   const QByteArray command =
       QByteArrayLiteral("[con_id=") + QByteArray::number(container_id) + QByteArrayLiteral("] focus");
-  if (sendRequest(kCommand, command)) {
-    return true;
-  }
-  return false;
+  return sendRequest(kCommand, command);
 }
 
 void SwayBackend::drainWork() {

@@ -201,7 +201,7 @@ struct PulseAudioBackend::Impl {
   std::atomic<uint64_t> monitor_generation{0};
 
   template <typename Callback>
-  void post(Callback callback) {
+  void post(const Callback& callback) {
     QMetaObject::invokeMethod(
         backend,
         [this, current = generation.load(), callback] {
@@ -213,7 +213,7 @@ struct PulseAudioBackend::Impl {
   }
 
   template <typename Callback>
-  void postMonitor(Callback callback) {
+  void postMonitor(const Callback& callback) {
     post([this, current = monitor_generation.load(), callback](PulseAudioBackend* self) {
       if (monitor_generation == current) {
         callback(self);
@@ -852,7 +852,7 @@ void PulseAudioBackend::onReconnectSucceeded() {
 void PulseAudioBackend::attemptReconnect() {
   if (!impl_->mainloop) {
     impl_->mainloop.reset(pulseSystem()->threaded_mainloop_new());
-    if (!impl_->mainloop || !pulseSystem()->threaded_mainloop_get_api(impl_->mainloop.get()) ||
+    if (!impl_->mainloop || pulseSystem()->threaded_mainloop_get_api(impl_->mainloop.get()) == nullptr ||
         pulseSystem()->threaded_mainloop_start(impl_->mainloop.get()) < 0) {
       impl_->mainloop.reset();
       onContextLost();

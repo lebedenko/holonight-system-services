@@ -16,6 +16,7 @@ class SwayBackend final : public CompositorBackend, public NumberedWorkspaceProv
  public:
   explicit SwayBackend(QString socket_path = {}, QObject* parent = nullptr);
   ~SwayBackend() override;
+  Q_DISABLE_COPY_MOVE(SwayBackend)
   void start() override;
   [[nodiscard]] NumberedWorkspaceState numberedWorkspaces() const override { return numbered_; }
   void activateNumberedSlot(int slot) override;
