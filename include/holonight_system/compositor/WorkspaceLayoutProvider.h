@@ -23,11 +23,13 @@ class WorkspaceLayoutEvents final : public QObject {
   void changed();
 };
 
+// NOLINTNEXTLINE(cppcoreguidelines-special-member-functions)  // The QObject member prevents copying and moving.
 class WorkspaceLayoutProvider {
  public:
   virtual ~WorkspaceLayoutProvider() = default;
   virtual void setLayoutSubscribed(bool subscribed) = 0;
   [[nodiscard]] virtual WorkspaceLayout workspaceLayout() const = 0;
+  // NOLINTNEXTLINE(readability-identifier-naming)  // Published API spelling.
   WorkspaceLayoutEvents layoutEvents;
 };
 

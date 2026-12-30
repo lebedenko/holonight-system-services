@@ -17,13 +17,14 @@ class KeyboardLayout : public QObject {
   Q_OBJECT
  public:
   using QObject::QObject;
+  // NOLINTNEXTLINE(performance-enum-size)  // Preserve the public enum ABI.
   enum class Result { Success, Invalid, Persistence, Stale, Denied, Failed };
   Q_ENUM(Result)
   static KeyboardLayout* create(QObject* parent);
-  virtual KeyboardConfiguration snapshot() const = 0;
+  [[nodiscard]] virtual KeyboardConfiguration snapshot() const = 0;
   virtual void apply(const KeyboardConfiguration& config) = 0;
   // Runtime selection uses the group name from the observed XKB keymap.
-  virtual bool canSelect() const { return false; }
+  [[nodiscard]] virtual bool canSelect() const { return false; }
   virtual void selectLayout(quint32 generation, quint32 index, const QString& name) {
     Q_UNUSED(generation)
     Q_UNUSED(index)

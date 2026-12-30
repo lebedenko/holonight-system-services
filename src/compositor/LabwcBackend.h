@@ -27,7 +27,7 @@ class LabwcBackend final : public CompositorBackend,
   ~LabwcBackend() override;
   [[nodiscard]] bool workspaceMovesAvailable() const override;
   quint32 requestWorkspaceMove(const QString& window, const QString& source, const QString& destination) override;
-  PlacementCapabilities placementCapabilities() const override { return capabilities_; }
+  [[nodiscard]] PlacementCapabilities placementCapabilities() const override { return capabilities_; }
   quint32 requestPlacement(const QString& window, const QString& source, const QString& destination, quint32 output,
                            quint32 topology, QPoint position) override;
   void setLayoutSubscribed(bool subscribed) override;

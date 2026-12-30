@@ -21,12 +21,12 @@ struct Projection {
 
 QStringList actions();
 QString layoutShortcut(QString session);
-bool available(QString session, QString id);
+bool available(QString session, QString action_id);
 QMap<QString, QString> defaults(QString session);
-QMap<QString, QString> labwcAction(QString id);
+QMap<QString, QString> labwcAction(QString action_id);
 // Source is a Sway or Lua entrypoint, Hyprland IPC binds JSON or ":bundled:".
 QMap<QString, QString> inspect(QString session, QString source, bool* complete);
-Projection render(QString session, QList<Binding> bindings, QString source, QString layoutShortcut = {});
+Projection render(QString session, QList<Binding> bindings, QString source, QString reserved = {});
 // Candidate fragment for the managed personal Lua wrapper. Native ownership is resolved at load time.
 QString renderPersonalHyprland(const QList<Binding>& bindings);
 // Only accepts wrappers in a private managed session directory.

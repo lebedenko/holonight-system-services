@@ -14,13 +14,15 @@ struct LabwcAssignment {
   std::optional<QString> pending_capture;
   std::optional<QString> capture;
 
-  void setCapture(const QString& id) { pending_capture = id.isEmpty() ? std::nullopt : std::optional(id); }
-  void assign(const QString& id, uint32_t pinned) {
+  void setCapture(const QString& identifier) {
+    pending_capture = identifier.isEmpty() ? std::nullopt : std::optional(identifier);
+  }
+  void assign(const QString& identifier, uint32_t pinned) {
     pending.reset();
     if (pinned == 1) {
       pending = QString{};
-    } else if (pinned == 0 && !id.isEmpty()) {
-      pending = QStringLiteral("protocol:") + id;
+    } else if (pinned == 0 && !identifier.isEmpty()) {
+      pending = QStringLiteral("protocol:") + identifier;
     }
   }
   void commit() {
@@ -39,19 +41,19 @@ inline void projectLabwcMembership(CompositorSnapshot& snapshot, const QHash<QSt
   }
   for (auto& window : snapshot.windows) {
     window.workspace_id.reset();
-    const auto it = assignments.constFind(window.id);
-    if (it == assignments.cend()) {
+    const auto assignment = assignments.constFind(window.id);
+    if (assignment == assignments.cend()) {
       complete = false;
-    } else if (!it->isEmpty()) {
-      if (known.contains(*it)) {
-        window.workspace_id = *it;
-        occupied.insert(*it);
+    } else if (!assignment->isEmpty()) {
+      if (known.contains(*assignment)) {
+        window.workspace_id = *assignment;
+        occupied.insert(*assignment);
       } else {
         complete = false;
       }
     }
   }
-  // occupied also gates exact card counts, so withhold it even for partial positive counts.
+  // occupied also gates exact card counts, so withhold assignment even for partial positive counts.
   for (auto& workspace : snapshot.workspaces) {
     workspace.occupied = complete ? std::optional(occupied.contains(workspace.id)) : std::nullopt;
   }

@@ -24,15 +24,25 @@ class Client final : public KeyboardLayout {
       });
       initialize();
     }
+    Q_DISABLE_COPY_MOVE(Protocol)
     ~Protocol() override {
-      if (isInitialized()) destroy();
+      if (isInitialized()) {
+        destroy();
+      }
     }
 
    private:
     void holonight_keyboard_layout_v1_snapshot(uint32_t generation, const QString& layouts, const QString& variants,
                                                uint32_t initial, const QString& shortcut,
                                                const QString& scope) override {
-      owner_.current_ = {generation, layouts.split(','), variants.split(','), initial, shortcut, scope};
+      owner_.current_ = {
+          .generation = generation,
+          .layouts = layouts.split(','),
+          .variants = variants.split(','),
+          .initial = initial,
+          .shortcut = shortcut,
+          .scope = scope,
+      };
       emit owner_.changed();
     }
     void holonight_keyboard_layout_v1_result(uint32_t status) override {
@@ -44,9 +54,9 @@ class Client final : public KeyboardLayout {
 
  public:
   explicit Client(QObject* parent) : KeyboardLayout(parent) {}
-  KeyboardConfiguration snapshot() const override { return current_; }
-  bool canSelect() const override {
-    return current_.generation && protocol_.isActive() && protocol_.QWaylandClientExtension::version() >= 2;
+  [[nodiscard]] KeyboardConfiguration snapshot() const override { return current_; }
+  [[nodiscard]] bool canSelect() const override {
+    return current_.generation != 0 && protocol_.isActive() && protocol_.QWaylandClientExtension::version() >= 2;
   }
   void selectLayout(quint32 generation, quint32 index, const QString& name) override {
     if (!canSelect()) {
@@ -76,7 +86,9 @@ class Client final : public KeyboardLayout {
 
 KeyboardLayout* KeyboardLayout::create(QObject* parent) {
 #ifdef HOLONIGHT_COMPOSITOR_WAYLAND
-  if (QGuiApplication::platformName().startsWith(QStringLiteral("wayland"))) return new Client(parent);
+  if (QGuiApplication::platformName().startsWith(QStringLiteral("wayland"))) {
+    return new Client(parent);
+  }
 #else
   Q_UNUSED(parent)
 #endif

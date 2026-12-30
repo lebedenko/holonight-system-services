@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QRectF>
 
+// NOLINTNEXTLINE(performance-enum-size)  // Preserve the public enum ABI.
 enum class PlacementPolicy : quint32 { Fixed, Floating, Maximized, Fullscreen, Tiled };
 
 struct PlacementOutput {
@@ -27,12 +28,14 @@ class WorkspacePlacementEvents final : public QObject {
   void finished(quint32 serial, bool accepted);
 };
 
+// NOLINTNEXTLINE(cppcoreguidelines-special-member-functions)  // The QObject member prevents copying and moving.
 class WorkspaceWindowPlacer {
  public:
   virtual ~WorkspaceWindowPlacer() = default;
   [[nodiscard]] virtual PlacementCapabilities placementCapabilities() const = 0;
   virtual quint32 requestPlacement(const QString& window, const QString& source, const QString& destination,
                                    quint32 output, quint32 topology, QPoint position) = 0;
+  // NOLINTNEXTLINE(readability-identifier-naming)  // Published API spelling.
   WorkspacePlacementEvents placementEvents;
 };
 

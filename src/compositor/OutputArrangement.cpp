@@ -6,6 +6,9 @@
 #include <QGuiApplication>
 #include <QWaylandClientExtensionTemplate>
 
+#include <array>
+#include <span>
+
 namespace {
 class Arrangement final : public OutputArrangement {
   class Protocol final : public QWaylandClientExtensionTemplate<Protocol>,
@@ -17,31 +20,41 @@ class Arrangement final : public OutputArrangement {
           pending_.clear();
           owner_.current_ = {};
           emit owner_.changed();
-          while (!owner_.replies_.isEmpty()) owner_.replies_.takeFirst()({});
+          while (!owner_.replies_.isEmpty()) {
+            owner_.replies_.takeFirst()({});
+          }
         }
       });
       initialize();
     }
+    Q_DISABLE_COPY_MOVE(Protocol)
     ~Protocol() override {
-      if (isInitialized()) destroy();
+      if (isInitialized()) {
+        destroy();
+      }
     }
 
    private:
-    void holonight_output_layout_v1_output(const QString& connector, const QString& description, int32_t x, int32_t y,
-                                           int32_t width, int32_t height) override {
-      pending_.append({connector, description, {x, y, width, height}});
+    void holonight_output_layout_v1_output(const QString& connector, const QString& description, int32_t left,
+                                           int32_t top, int32_t width, int32_t height) override {
+      pending_.append({.connector = connector, .description = description, .geometry = {left, top, width, height}});
     }
-    void holonight_output_layout_v1_mode(uint32_t id, int32_t width, int32_t height, int32_t refresh,
+    void holonight_output_layout_v1_mode(uint32_t mode_id, int32_t width, int32_t height, int32_t refresh,
                                          uint32_t preferred) override {
-      pending_.last().modes.append({id, {width, height}, refresh, preferred != 0});
+      pending_.last().modes.append(
+          {.id = mode_id, .pixels = {width, height}, .refreshMilliHz = refresh, .preferred = preferred != 0});
     }
-    void holonight_output_layout_v1_configuration(const QString& identity, uint32_t id, int32_t width, int32_t height,
-                                                  int32_t refresh, const QString& scale, uint32_t transform) override {
+    void holonight_output_layout_v1_configuration(const QString& identity, uint32_t mode_id, int32_t width,
+                                                  int32_t height, int32_t refresh, const QString& scale,
+                                                  uint32_t transform) override {
       auto& output = pending_.last();
       output.identity = identity;
-      output.currentMode = {id, {width, height}, refresh, false};
-      for (const auto& mode : std::as_const(output.modes))
-        if (mode.id == id) output.currentMode.preferred = mode.preferred;
+      output.currentMode = {.id = mode_id, .pixels = {width, height}, .refreshMilliHz = refresh};
+      for (const auto& mode : std::as_const(output.modes)) {
+        if (mode.id == mode_id) {
+          output.currentMode.preferred = mode.preferred;
+        }
+      }
       output.scale = scale.toFloat();
       output.transform = transform;
     }
@@ -49,19 +62,23 @@ class Arrangement final : public OutputArrangement {
     void holonight_output_layout_v1_ownership(uint32_t owned) override { owned_ = owned != 0; }
     bool owned_ = false;
     void holonight_output_layout_v1_done(uint32_t generation, uint32_t busy) override {
-      owner_.current_ = {generation,
-                         busy != 0,
-                         std::exchange(pending_, {}),
-                         QWaylandClientExtension::version() >= 3,
-                         std::exchange(owned_, false),
-                         QWaylandClientExtension::version() >= 4};
+      owner_.current_ = {
+          .generation = generation,
+          .busy = busy != 0,
+          .outputs = std::exchange(pending_, {}),
+          .supportsConfiguration = QWaylandClientExtension::version() >= 3,
+          .ownsPreview = std::exchange(owned_, false),
+          .supportsEnablement = QWaylandClientExtension::version() >= 4,
+      };
       emit owner_.changed();
     }
     void holonight_output_layout_v1_result(uint32_t status) override {
       emit owner_.result(static_cast<Result>(status));
     }
     void holonight_output_layout_v1_pointer_output(const QString& connector) override {
-      if (!owner_.replies_.isEmpty()) owner_.replies_.takeFirst()(connector);
+      if (!owner_.replies_.isEmpty()) {
+        owner_.replies_.takeFirst()(connector);
+      }
     }
     Arrangement& owner_;
     QList<DesktopOutput> pending_;
@@ -69,8 +86,8 @@ class Arrangement final : public OutputArrangement {
 
  public:
   explicit Arrangement(QObject* parent) : OutputArrangement(parent) {}
-  bool available() const override { return current_.generation != 0; }
-  OutputSnapshot snapshot() const override { return current_; }
+  [[nodiscard]] bool available() const override { return current_.generation != 0; }
+  [[nodiscard]] OutputSnapshot snapshot() const override { return current_; }
   void requestPointerOutput(PointerReply reply) override {
     if (!protocol_.isActive() || protocol_.QWaylandClientExtension::version() < 2) {
       reply({});
@@ -85,9 +102,9 @@ class Arrangement final : public OutputArrangement {
       return;
     }
     QByteArray data;
-    for (const auto& p : positions) {
-      const qint32 pair[]{p.x(), p.y()};
-      data.append(reinterpret_cast<const char*>(pair), sizeof(pair));
+    for (const auto& position : positions) {
+      const std::array coordinates{position.x(), position.y()};
+      data.append(QByteArrayView(std::as_bytes(std::span{coordinates})));
     }
     protocol_.preview(generation, data);
   }
@@ -103,26 +120,32 @@ class Arrangement final : public OutputArrangement {
         emit result(Result::Rejected);
         return;
       }
-      const qint32 tuple[]{output.position.x(), output.position.y(), static_cast<qint32>(output.modeId),
-                           output.scale120, output.enabled};
-      data.append(reinterpret_cast<const char*>(tuple), sizeof(qint32) * (current_.supportsEnablement ? 5 : 4));
+      const std::array<qint32, 5> fields{
+          output.position.x(), output.position.y(),    static_cast<qint32>(output.modeId),
+          output.scale120,     output.enabled ? 1 : 0,
+      };
+      const auto values = std::span{fields}.first(current_.supportsEnablement ? 5 : 4);
+      data.append(QByteArrayView(std::as_bytes(values)));
     }
-    if (current_.supportsEnablement)
+    if (current_.supportsEnablement) {
       protocol_.configure_outputs(generation, data);
-    else
+    } else {
       protocol_.configure(generation, data);
+    }
   }
   void confirm(quint32 generation) override {
-    if (available())
+    if (available()) {
       protocol_.confirm(generation);
-    else
+    } else {
       emit result(Result::Rejected);
+    }
   }
   void revert(quint32 generation) override {
-    if (available())
+    if (available()) {
       protocol_.revert(generation);
-    else
+    } else {
       emit result(Result::Rejected);
+    }
   }
 
  private:
@@ -135,7 +158,9 @@ class Arrangement final : public OutputArrangement {
 
 OutputArrangement* OutputArrangement::create(QObject* parent) {
 #ifdef HOLONIGHT_COMPOSITOR_WAYLAND
-  if (QGuiApplication::platformName().startsWith(QStringLiteral("wayland"))) return new Arrangement(parent);
+  if (QGuiApplication::platformName().startsWith(QStringLiteral("wayland"))) {
+    return new Arrangement(parent);
+  }
 #else
   Q_UNUSED(parent)
 #endif
